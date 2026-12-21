@@ -1,0 +1,8 @@
+entsoe-py>=0.7
+pandas>=2.0
+numpy
+python-dotenv
+pyomo>=6.7
+highspy
+streamlit>=1.40
+altair>=5

@@ -1,0 +1,106 @@
+# ⚡ When should an electric fleet charge?
+
+**Same 5 vans. Same energy. Same departure times. 27% cheaper to charge, just by choosing *when*.**
+
+This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in SQLite, schedules overnight charging for a small electric delivery fleet with Pyomo and HiGHS, and shows the resulting charging signal and savings on a Streamlit dashboard.
+
+<!-- Replace with a screenshot or GIF of the dashboard -->
+![Dashboard](docs/dashboard.gif)
+
+**Live demo:** _link to the Streamlit app_
+
+## Results (1 January to 20 December 2026)
+
+| | Charge on arrival | Optimised | Difference |
+|---|---|---|---|
+| Energy charged | 99.5 MWh | 99.5 MWh | same |
+| Cost | 16,961 EUR | 12,312 EUR | **-4,649 EUR (-27.4%)** |
+| Average price paid | 170.5 EUR/MWh | 123.8 EUR/MWh | market average: 131.1 |
+| Saving per van | | | **about 930 EUR** |
+
+Charging on arrival lands right on the evening price peak, so the fleet pays 30% above the market average. The optimiser moves the same energy into the night and ends up paying *less* than the market average.
+
+**Flexibility is what pays.** Vans that need only a small share of their plug-in window to fill up save the most. The Mercedes eSprinters (113 kWh on 11 kW) need most of the night just to charge, so they save least.
+
+## How it works
+
+```
+ENTSO-E day-ahead prices ──► SQLite (prices.db) ──┬──► baseline.py  (charge on arrival) ──┐
+                                                  │                                       ├──► dashboard.py
+fleet.py ──► sessions.csv ────────────────────────┴──► optimise.py  (Pyomo + HiGHS) ──────┘
+```
+
+| Step | Script | What it does |
+|---|---|---|
+| 1 | `cache_prices.py` | Downloads DE-LU day-ahead (SDAC) prices month by month into `prices.db`. Handles 15-minute and hourly resolution and clock changes, retries temporary server errors, and records days with no data. |
+| 2 | `fleet.py` | Builds one overnight charging session per van per night and saves `sessions.csv`. |
+| 3 | `baseline.py` | Charges every van at full power from plug-in. This is the reference. |
+| 4 | `optimise.py` | Linear programme: minimise cost subject to each van's energy need, charger power and plug-in window. Optional depot connection limit. |
+| 5 | `dashboard.py` | Streamlit dashboard, including a live "what if the depot connection were limited?" re-optimisation. |
+
+**The model.** For every session *s* and 15-minute slot *t* in its plug-in window, choose the energy drawn *x(s,t)*:
+
+- minimise Σ price(t) · x(s,t)
+- subject to Σₜ x(s,t) = energy needed(s) for every session
+- and 0 ≤ x(s,t) ≤ charger power(s) × 0.25 h
+- optionally Σₛ x(s,t) ≤ depot limit × 0.25 h in every slot
+
+All 1,745 sessions (about 87,000 variables) solve in seconds with HiGHS.
+
+**Why no price forecast?** Day-ahead prices for the whole next day are published around 13:00. The vans plug in from about 17:00 and leave the next morning, so every price in their window is already known. This is how the schedule would run in practice.
+
+## The fleet
+
+| Vans | Model | Usable battery | AC charger |
+|---|---|---|---|
+| 2 | VW ID. Buzz Cargo | 77 kWh | 11 kW |
+| 2 | Mercedes eSprinter | 113 kWh | 11 kW |
+| 1 | Ford E-Transit | 68 kWh | 11 kW |
+
+Arrival (about 17:00 to 19:00) and departure (about 06:00 to 07:30) vary randomly from night to night with a fixed seed. Each van must reach 85 to 90% state of charge by departure. Any fleet can be used instead by supplying a `sessions.csv` with the columns `vehicle_id, arrival, departure, charger_kw, energy_needed_kwh`.
+
+## Run it yourself
+
+```bash
+git clone <this repo>
+cd <repo folder>
+pip install -r requirements.txt
+```
+
+The repository includes the cached prices and results, so the dashboard runs straight away:
+
+```bash
+streamlit run dashboard.py
+```
+
+To refresh prices and rerun the pipeline you need a free ENTSO-E API token. Register at [transparency.entsoe.eu](https://transparency.entsoe.eu), request API access by email, then copy `.env.example` to `.env` and paste your token. Then:
+
+```bash
+python cache_prices.py
+python fleet.py
+python baseline.py
+python optimise.py
+```
+
+## Assumptions and limitations
+
+- **Wholesale only.** Grid fees, taxes and supplier margin are left out. They apply per kWh in both cases, so the saving in euros holds but the percentage on a full bill is smaller.
+- **Simulated schedule.** Arrival times and states of charge are random draws, not measured data.
+- **Price-taker.** The fleet is too small to move the market.
+- **Simplified charging.** Constant power up to full, 92% charging efficiency.
+- **Data gaps.** Two days (20 November and 19 December 2026) have no SDAC price on ENTSO-E and are skipped. On those days ENTSO-E only publishes a separate local auction (classification sequence 2), which is not used.
+
+## Technical notes
+
+- Bidding zone DE-LU, EIC `10Y1001A1001A82H`, via [entsoe-py](https://github.com/EnergieID/entsoe-py).
+- Day-ahead prices are in 15-minute resolution since 1 October 2025. The code handles 96 and 24 periods a day, and 92 or 100 on clock-change days.
+- Timestamps are stored in UTC and shown in Europe/Berlin time.
+- The API token is read from `.env` and is never committed.
+
+## What's next
+
+This is groundwork for my master's thesis on vehicle-to-grid (V2G) for logistics fleets at Europa-Universität Flensburg. Next steps: bidirectional charging, measured fleet data, and the question of how small fleets can be aggregated to make flexibility commercially viable.
+
+## Author
+
+Kweku, M.Eng. student, Europa-Universität Flensburg · [GitHub](https://github.com/KayO5512)

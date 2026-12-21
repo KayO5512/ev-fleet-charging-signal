@@ -1,0 +1,8 @@
+# Secrets: the ENTSO-E token lives here and must never be committed
+.env
+
+# Python and editor clutter
+__pycache__/
+*.pyc
+.spyproject/
+.ipynb_checkpoints/
