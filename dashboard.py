@@ -84,7 +84,9 @@ section[data-testid="stSidebar"] input {{ color: #191919 !important; -webkit-tex
 </style>
 """, unsafe_allow_html=True)
 
-alt.themes.register("planner", lambda: {"config": {
+@alt.theme.register("planner", enable=True)
+def planner_theme():
+    return alt.theme.ThemeConfig({"config": {
     "font": "Inter", "view": {"stroke": None},
     "axis": {"labelColor": "#666666", "titleColor": "#666666", "gridColor": "#eef0f3",
              "domainColor": "#d0d4da", "tickColor": "#d0d4da", "labelFontSize": 12,
@@ -92,7 +94,6 @@ alt.themes.register("planner", lambda: {"config": {
     "legend": {"labelColor": "#191919", "labelFontSize": 12},
     "title": {"anchor": "start", "fontSize": 14, "fontWeight": 600, "color": "#191919"},
 }})
-alt.themes.enable("planner")
 
 
 # ---------- data ----------
@@ -272,7 +273,7 @@ with st.sidebar:
     depot_limit = None
     if limit_on:
         depot_limit = st.slider("Grid connection (kW)", 10, int(n_vehicles * 11),
-                                max(10, int(n_vehicles * 11 * 0.4)), step=5)
+                                max(10, int(n_vehicles * 11 * 0.6)), step=5)
 
     st.markdown("## Schedule")
     arrive = st.slider("Vehicles return between", 12, 23, key="arrive", format="%d:00")
@@ -346,12 +347,23 @@ period_txt = f"{pd.Timestamp(period[0]):%d %b %Y} to {pd.Timestamp(period[1]):%d
 fleet_txt = (f"{n_vehicles} {'vehicle' if n_vehicles == 1 else 'vehicles'}"
              f" ({escape(mix_choice.lower() if mix_choice.startswith('Mixed') else mix_choice)})")
 
+short_share = unmet / (energy * 1000 + unmet) if energy else 0
+if short_share > 0.005:
+    # Savings would be flattering: the optimised plan buys less energy than the baseline
+    cause = (f"a {depot_limit:,.0f} kW grid connection" if depot_limit
+             else f"{charger_kw:g} kW chargers")
+    answer_txt = (f"With {cause}, {fleet_txt} cannot be fully "
+                  f"charged: <b>{short_share:.0%} of the energy needed is missing</b>. Raise the "
+                  f"grid connection or charger power before comparing costs.")
+else:
+    answer_txt = (f"Charging {fleet_txt} at the cheapest hours instead of on arrival would have "
+                  f"cut the electricity bill by <b>{saving:,.0f} EUR ({share:.0%})</b>, about "
+                  f"<b>{per_vehicle_year:,.0f} EUR per vehicle per year</b>.")
+
 st.markdown(f"""
 <div class="answer">
   <div class="q">Your scenario · {period_txt}</div>
-  <div class="a">Charging {fleet_txt} at the cheapest hours instead of on arrival
-  would have cut the electricity bill by <b>{saving:,.0f} EUR ({share:.0%})</b>,
-  about <b>{per_vehicle_year:,.0f} EUR per vehicle per year</b>.</div>
+  <div class="a">{answer_txt}</div>
 </div>
 <div class="kpis">
   <div class="kpi"><div class="label">Cost, charge on arrival</div>
@@ -441,7 +453,7 @@ with tab_night:
     st.altair_chart((plugged + charging).properties(
         height=max(160, 18 * len(show)),
         title="When each vehicle charges (grey: plugged in, blue: charging)"),
-        use_container_width=True)
+        width="stretch")
     if n_vehicles > 60:
         st.caption(f"Showing the first 60 of {n_vehicles} vehicles. The download has all of them.")
 
@@ -471,7 +483,7 @@ with tab_night:
         layers.append(alt.Chart(pd.DataFrame({"kw": [depot_limit]})).mark_rule(
             color="#191919", strokeDash=[6, 4]).encode(y="kw:Q"))
     st.altair_chart(alt.vconcat(p1, alt.layer(*layers)).resolve_scale(x="shared"),
-                    use_container_width=True)
+                    width="stretch")
 
     # Start and stop times per vehicle, and the export a charge point system would take
     table = blocks.assign(window=blocks["start"].dt.strftime("%H:%M") + "–" +
@@ -485,7 +497,7 @@ with tab_night:
     st.dataframe(table.rename(columns={
         "vehicle_id": "Vehicle", "model": "Model", "plug_in": "Plugs in", "leave": "Leaves",
         "charging_windows": "Charge during", "energy_kwh": "kWh", "cost_eur": "Cost (EUR)"}).round(2),
-        hide_index=True, use_container_width=True)
+        hide_index=True, width="stretch")
 
     export = blocks.assign(start=blocks["start"].dt.strftime("%Y-%m-%d %H:%M"),
                            end=blocks["end"].dt.strftime("%Y-%m-%d %H:%M")).round(3)
@@ -533,14 +545,14 @@ with tab_when:
                      alt.Tooltip("price:Q", format=".1f", title="Average EUR/MWh")],
         ).properties(height=max(200, 30 * heat["month"].nunique()),
                      title="Average price from 18:00 to 08:00, by month (darker = cheaper)"),
-        use_container_width=True)
+        width="stretch")
 
     st.dataframe(best.assign(**{"Cheapest 4 hours": best["from"].dt.strftime("%H:%M") + "–" +
                                 best["to"].dt.strftime("%H:%M"),
                                 "Average price (EUR/MWh)": best["avg_price"].round(1)})
                  [["month", "Cheapest 4 hours", "Average price (EUR/MWh)"]]
                  .rename(columns={"month": "Month"}),
-                 hide_index=True, use_container_width=True)
+                 hide_index=True, width="stretch")
 
     avg = profile.groupby("minute")[["base_kw", "opt_kw"]].mean().reset_index()
     avg["time"] = clock(avg["minute"])
@@ -555,7 +567,7 @@ with tab_when:
                      alt.Tooltip("strategy:N", title="Strategy"),
                      alt.Tooltip("kw:Q", format=",.1f", title="Average fleet load (kW)")],
         ).properties(height=260, title="Average fleet load by time of day, whole period"),
-        use_container_width=True)
+        width="stretch")
 
 # ---------- month by month ----------
 
@@ -573,7 +585,7 @@ with tab_month:
                      alt.Tooltip("cost_opt:Q", format=",.0f", title="Optimised (EUR)"),
                      alt.Tooltip("saving:Q", format=",.0f", title="Saving (EUR)")],
         ).properties(height=300, title="Saving per month"),
-        use_container_width=True)
+        width="stretch")
     st.download_button("Download nightly results (CSV)", nights.to_csv(index=False),
                        file_name="fleet_charging_results.csv", mime="text/csv")
 
@@ -609,7 +621,7 @@ with tab_method:
         st.dataframe(pd.DataFrame(
             [(k, f"{v[0]} kWh", f"{v[1]} kW") for k, v in MODELS.items()],
             columns=["Model", "Usable battery", "Max AC charging"]),
-            hide_index=True, use_container_width=True)
+            hide_index=True, width="stretch")
         st.markdown(
             "#### Data and code\n"
             "Source of the price data: ENTSO-E Transparency Platform "

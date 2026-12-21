@@ -4,7 +4,6 @@
 
 This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in SQLite, plans cost-minimal overnight charging for an electric fleet with Pyomo and HiGHS, and compares it with charging on arrival. The interactive planner lets you set your own fleet size, vehicle mix, charger power, schedules, grid connection limit and grid fees, and recalculates the savings for every night of the year.
 
-<!-- Replace with a screenshot or GIF of the dashboard -->
 ![Dashboard](docs/dashboard.gif)
 
 **Live demo:** [open the dashboard](https://ev-fleet-charging-signal-6k375q62ylyvcegbrnqmig.streamlit.app)

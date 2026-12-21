@@ -1,9 +1,10 @@
-entsoe-py>=0.7
-pandas>=2.0
-numpy
-python-dotenv
-pyomo>=6.7
-highspy
-streamlit>=1.40
-altair>=5
-scipy
+# Tested versions. Streamlit and Altair are pinned exactly, because their APIs change.
+streamlit==1.68.0
+altair==6.4.0
+entsoe-py>=1.0,<2
+pandas>=2.2,<4
+numpy>=2.0,<3
+scipy>=1.13,<2
+pyomo>=6.7,<7
+highspy>=1.7,<2
+python-dotenv>=1.0,<2
