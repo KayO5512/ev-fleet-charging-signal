@@ -7,7 +7,7 @@ This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in
 <!-- Replace with a screenshot or GIF of the dashboard -->
 ![Dashboard](docs/dashboard.gif)
 
-**Live demo:** _link to the Streamlit app_
+**Live demo:** [ev-fleet-charging-signal.streamlit.app](https://ev-fleet-charging-signal-6k375q62ylyvcegbrnqmig.streamlit.app)
 
 ## Results (1 January to 20 December 2026)
 

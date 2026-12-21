@@ -85,7 +85,7 @@ st.markdown(
 )
 st.caption(
     f"German day-ahead prices (ENTSO-E, bidding zone DE-LU), "
-    f"{prices.index.min().date()} to {prices.index.max().date()}, "
+    f"{prices.index.min().date()} to {(prices.index.max() - pd.Timedelta(minutes=45)).date()}, "
     f"{len(sessions):,} overnight charging sessions, optimised with Pyomo and HiGHS."
 )
 
