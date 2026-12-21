@@ -83,6 +83,10 @@ python baseline.py
 python optimise.py
 ```
 
+## Daily price updates
+
+A GitHub Action (`.github/workflows/update-prices.yml`) runs every afternoon after the day-ahead results are published, fetches the last 14 days of prices and commits the updated `prices.db`. The live app then shows tonight's charging plan. It needs the ENTSO-E token stored as a repository secret named `ENTSOE_API_KEY` (Settings, Secrets and variables, Actions).
+
 ## Assumptions and limitations
 
 - **Wholesale only.** Grid fees, taxes and supplier margin are left out. They apply per kWh in both cases, so the saving in euros holds but the percentage on a full bill is smaller.

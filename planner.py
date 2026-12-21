@@ -51,6 +51,7 @@ class Scenario:
     end: str = "2026-12-31"
     extra_eur_mwh: float = 0.0            # grid fees and taxes per MWh, same in both cases
     efficiency: float = 0.92
+    ready_margin_min: int = 0             # charging must finish this long before departure
     seed: int = 42
 
 
@@ -112,68 +113,101 @@ def _solve_limited(price, cap, need, limit_kwh):
     return drawn, res.x[n:]
 
 
+def plan_night(prices: pd.Series, sc: Scenario, d, fleet: pd.DataFrame | None = None):
+    """Baseline and optimised schedules for one night (12:00 on day d to 12:00 the next day).
+
+    Returns None if prices are incomplete, otherwise a dict with the slot index,
+    prices, plug-in and departure times, energy needs and both schedules (kWh per
+    vehicle per slot). Random draws are seeded per night, so any night can be
+    recomputed on its own and gives the same result as in a full-period run."""
+    fleet = build_fleet(sc) if fleet is None else fleet
+    V = len(fleet)
+    battery = fleet["battery_kwh"].to_numpy(float)
+    slot_kwh = fleet["power_kw"].to_numpy(float) * SLOT_H
+
+    start = pd.Timestamp(d, tz=TZ) + pd.Timedelta(hours=12)
+    idx = pd.date_range(start, start + pd.Timedelta(hours=24), freq="15min", inclusive="left")
+    price = prices.reindex(idx).to_numpy()
+    if np.isnan(price).any():
+        return None
+    T = len(idx)
+    minutes = (idx - start).total_seconds().to_numpy() / 60
+    rng = np.random.default_rng([sc.seed, pd.Timestamp(d).toordinal()])
+
+    # Random plug-in and departure times on the 15-minute grid (minutes after 12:00)
+    arr = np.ceil((rng.uniform(sc.arrive_from, sc.arrive_to, V) * 60 - 12 * 60) / 15) * 15
+    dep = np.floor((rng.uniform(sc.depart_from, sc.depart_to, V) * 60 + 12 * 60) / 15) * 15
+    ready = np.maximum(arr, dep - np.ceil(sc.ready_margin_min / 15) * 15)
+    avail = (minutes[None, :] >= arr[:, None]) & (minutes[None, :] < ready[:, None])
+    cap = avail * slot_kwh[:, None]
+
+    # Energy to replace from the grid, capped by what the window allows
+    use = battery * sc.daily_use_pct / 100 * rng.uniform(0.8, 1.2, V)
+    use = np.minimum(use, battery * sc.target_soc_pct / 100)
+    need_grid = use / sc.efficiency
+    need = np.minimum(need_grid, cap.sum(axis=1))
+
+    base = _fill_in_order(np.arange(T), cap, need)
+    if sc.depot_limit_kw is None:
+        opt = _fill_in_order(np.argsort(price, kind="stable"), cap, need)
+        unmet = np.zeros(V)
+    else:
+        opt, unmet = _solve_limited(price, cap, need, sc.depot_limit_kw * SLOT_H)
+    return {"idx": idx, "minutes": minutes, "price": price, "arr": arr, "dep": dep,
+            "ready": ready, "need": need, "short": need_grid - need + unmet,
+            "base": base, "opt": opt, "fleet": fleet}
+
+
 def simulate(prices: pd.Series, sc: Scenario, missing: set = frozenset()):
     """Run baseline and optimised charging for every night in the scenario.
 
-    Returns a dict with per-night results, the average daily load profile
-    and the fleet table."""
-    rng = np.random.default_rng(sc.seed)
+    Returns a dict with per-night results, the per-night load profiles and the
+    fleet table."""
     fleet = build_fleet(sc)
-    V = len(fleet)
-    battery = fleet["battery_kwh"].to_numpy(float)
-    pmax = fleet["power_kw"].to_numpy(float)
-    slot_kwh = pmax * SLOT_H
-    limit_kwh = None if sc.depot_limit_kw is None else sc.depot_limit_kw * SLOT_H
-
-    nights = _nights(prices, sc, set(missing))
     per_night, profile_rows = [], []
-    for d in nights:
-        start = pd.Timestamp(d, tz=TZ) + pd.Timedelta(hours=12)
-        idx = pd.date_range(start, start + pd.Timedelta(hours=24), freq="15min", inclusive="left")
-        price = prices.reindex(idx).to_numpy()
-        if np.isnan(price).any():
+    for d in _nights(prices, sc, set(missing)):
+        r = plan_night(prices, sc, d, fleet)
+        if r is None:
             continue
-        T = len(idx)
-        minutes = (idx - start).total_seconds().to_numpy() / 60
-
-        # Random plug-in and departure times on the 15-minute grid
-        arr = rng.uniform(sc.arrive_from, sc.arrive_to, V) * 60 - 12 * 60
-        dep = rng.uniform(sc.depart_from, sc.depart_to, V) * 60 + 12 * 60
-        arr = np.ceil(arr / 15) * 15
-        dep = np.floor(dep / 15) * 15
-        avail = (minutes[None, :] >= arr[:, None]) & (minutes[None, :] < dep[:, None])
-        cap = avail * slot_kwh[:, None]
-
-        # Energy to replace from the grid, capped by what the window allows
-        use = battery * sc.daily_use_pct / 100 * rng.uniform(0.8, 1.2, V)
-        use = np.minimum(use, battery * sc.target_soc_pct / 100)
-        need_grid = use / sc.efficiency
-        need = np.minimum(need_grid, cap.sum(axis=1))
-        short_window = need_grid - need
-
-        base = _fill_in_order(np.arange(T), cap, need)
-        if limit_kwh is None:
-            opt = _fill_in_order(np.argsort(price, kind="stable"), cap, need)
-            unmet = np.zeros(V)
-        else:
-            opt, unmet = _solve_limited(price, cap, need, limit_kwh)
-
-        p = price + sc.extra_eur_mwh
+        p = r["price"] + sc.extra_eur_mwh
+        base, opt = r["base"].sum(axis=0), r["opt"].sum(axis=0)
         per_night.append({
             "night": d,
-            "energy_mwh": need.sum() / 1000,
-            "cost_base": (base.sum(axis=0) * p).sum() / 1000,
-            "cost_opt": (opt.sum(axis=0) * p).sum() / 1000,
-            "peak_base_kw": base.sum(axis=0).max() / SLOT_H,
-            "peak_opt_kw": opt.sum(axis=0).max() / SLOT_H,
-            "unmet_kwh": unmet.sum() + short_window.sum(),
+            "energy_mwh": r["need"].sum() / 1000,
+            "cost_base": (base * p).sum() / 1000,
+            "cost_opt": (opt * p).sum() / 1000,
+            "peak_base_kw": base.max() / SLOT_H,
+            "peak_opt_kw": opt.max() / SLOT_H,
+            "unmet_kwh": r["short"].sum(),
         })
         profile_rows.append(pd.DataFrame({
-            "minute": minutes, "price": price,
-            "base_kw": base.sum(axis=0) / SLOT_H, "opt_kw": opt.sum(axis=0) / SLOT_H,
-            "night": d,
+            "minute": r["minutes"], "price": r["price"],
+            "base_kw": base / SLOT_H, "opt_kw": opt / SLOT_H, "night": d,
         }))
 
     nights_df = pd.DataFrame(per_night)
     profile = pd.concat(profile_rows) if profile_rows else pd.DataFrame()
     return {"nights": nights_df, "profile": profile, "fleet": fleet}
+
+
+def charging_blocks(r: dict, which: str = "opt") -> pd.DataFrame:
+    """Turn a night's schedule into contiguous charging blocks per vehicle:
+    vehicle_id, start, end, average power (kW), energy (kWh), cost (EUR)."""
+    sched, idx, price, fleet = r[which], r["idx"], r["price"], r["fleet"]
+    rows = []
+    for v, vid in enumerate(fleet["vehicle_id"]):
+        on = sched[v] > 1e-6
+        t = 0
+        while t < len(on):
+            if not on[t]:
+                t += 1
+                continue
+            s = t
+            while t < len(on) and on[t]:
+                t += 1
+            e_kwh = sched[v, s:t].sum()
+            rows.append({"vehicle_id": vid, "model": fleet["model"].iat[v],
+                         "start": idx[s], "end": idx[s] + pd.Timedelta(minutes=15 * (t - s)),
+                         "power_kw": e_kwh / ((t - s) * SLOT_H), "energy_kwh": e_kwh,
+                         "cost_eur": (sched[v, s:t] * price[s:t]).sum() / 1000})
+    return pd.DataFrame(rows)

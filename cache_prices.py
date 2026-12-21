@@ -97,7 +97,8 @@ def record_missing_days(conn, start, last_day):
     days = pd.date_range(start.date(), last_day)
     missing = [str(d.date()) for d in days if d.date() not in have]
     with conn:
-        conn.execute("DELETE FROM missing_days")
+        conn.execute("DELETE FROM missing_days WHERE day >= ? AND day <= ?",
+                     (str(start.date()), str(last_day)))
         conn.executemany("INSERT INTO missing_days VALUES (?)", [(d,) for d in missing])
     return missing
 
@@ -149,4 +150,11 @@ def cache_prices(start_date="2026-01-01", end_date=None):
 
 
 if __name__ == "__main__":
-    cache_prices()
+    import sys
+    # "python cache_prices.py 14" refreshes only the last 14 days (used by the daily update);
+    # without an argument the whole period from 1 January 2026 is downloaded.
+    if len(sys.argv) > 1:
+        days = int(sys.argv[1])
+        cache_prices(start_date=str((pd.Timestamp.now(tz=TZ) - pd.Timedelta(days=days)).date()))
+    else:
+        cache_prices()
