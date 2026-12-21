@@ -6,3 +6,9 @@ __pycache__/
 *.pyc
 .spyproject/
 .ipynb_checkpoints/
+
+# Raw ENTSO-E day-ahead prices are not redistributed (not on ENTSO-E's open-data list).
+# They are downloaded locally with your own token.
+prices.db
+baseline_schedule.csv
+optimised_schedule.csv

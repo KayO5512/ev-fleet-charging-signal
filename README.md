@@ -25,9 +25,9 @@ Charging on arrival lands right on the evening price peak, so the fleet pays 30%
 ## How it works
 
 ```
-ENTSO-E day-ahead prices ──► SQLite (prices.db) ──┬──► baseline.py  (charge on arrival) ──┐
-                                                  │                                       ├──► dashboard.py
-fleet.py ──► sessions.csv ────────────────────────┴──► optimise.py  (Pyomo + HiGHS) ──────┘
+ENTSO-E day-ahead prices ──► SQLite (local prices.db) ┬──► baseline.py  (charge on arrival) ──┐
+                                                      │                                       ├──► dashboard.py
+fleet.py ──► sessions.csv ────────────────────────────┴──► optimise.py  (Pyomo + HiGHS) ──────┘
 ```
 
 | Step | Script | What it does |
@@ -68,13 +68,13 @@ cd <repo folder>
 pip install -r requirements.txt
 ```
 
-The repository includes the cached prices and results, so the dashboard runs straight away:
+You need a free ENTSO-E API token. Register at [transparency.entsoe.eu](https://transparency.entsoe.eu), request API access by email, then copy `.env.example` to `.env` and paste your token. Then:
 
 ```bash
 streamlit run dashboard.py
 ```
 
-To refresh prices and rerun the pipeline you need a free ENTSO-E API token. Register at [transparency.entsoe.eu](https://transparency.entsoe.eu), request API access by email, then copy `.env.example` to `.env` and paste your token. Then:
+On first start the dashboard downloads a year of prices into a local `prices.db` (about a minute), and after that refreshes the last 14 days every few hours. To run the reference pipeline from the command line:
 
 ```bash
 python cache_prices.py
@@ -83,9 +83,9 @@ python baseline.py
 python optimise.py
 ```
 
-## Daily price updates
+## Price data and licence
 
-A GitHub Action (`.github/workflows/update-prices.yml`) runs every afternoon after the day-ahead results are published, fetches the last 14 days of prices and commits the updated `prices.db`. The live app then shows tonight's charging plan. It needs the ENTSO-E token stored as a repository secret named `ENTSOE_API_KEY` (Settings, Secrets and variables, Actions).
+The price data comes from the **ENTSO-E Transparency Platform** ([transparency.entsoe.eu](https://transparency.entsoe.eu)), day-ahead prices for bidding zone DE-LU. Under the platform's terms of use, day-ahead prices are not on ENTSO-E's open-data (CC BY 4.0) list, so raw prices are not redistributed here: `prices.db` and the slot-by-slot schedule files stay on your own machine (see `.gitignore`). The live app fetches prices from ENTSO-E with its own token and shows only charts and results derived from them. Your token stays in `.env` locally, or in the app's secret settings on Streamlit Cloud (`ENTSOE_API_KEY`), and is never committed.
 
 ## Assumptions and limitations
 

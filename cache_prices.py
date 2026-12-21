@@ -84,7 +84,11 @@ def fetch_chunk(client, start, end, api_key):
             prices = client.query_day_ahead_prices(ZONE, start=start, end=end)
             return prices[(prices.index >= start) & (prices.index < end)]
         except Exception as e:
-            print(f"  attempt {attempt} failed: {safe_error(e, api_key)}")
+            msg = safe_error(e, api_key)
+            print(f"  attempt {attempt} failed: {msg}")
+            if "401" in msg or "Unauthorized" in msg:
+                print("  The token was refused, so there is no point retrying.")
+                return None
             if attempt < RETRIES:
                 time.sleep(5 * attempt)
     return None
@@ -106,7 +110,8 @@ def record_missing_days(conn, start, last_day):
 def cache_prices(start_date="2026-01-01", end_date=None):
     load_dotenv(override=True)   # always read the current token from .env
     api_key = os.getenv("ENTSOE_API_KEY")
-    client = EntsoePandasClient(api_key=api_key)
+    # Our own retry loop (fetch_chunk) handles retries, so switch off the slow built-in one
+    client = EntsoePandasClient(api_key=api_key, retry_count=1, retry_delay=5, timeout=60)
 
     today = pd.Timestamp.now(tz=TZ).normalize()
     start = pd.Timestamp(start_date, tz=TZ)
@@ -121,12 +126,18 @@ def cache_prices(start_date="2026-01-01", end_date=None):
     remove_old_backfill(conn)
 
     chunk_start = start
+    any_ok = False
     while chunk_start < end:
         chunk_end = min(chunk_start + pd.DateOffset(months=1), end)
         prices = fetch_chunk(client, chunk_start, chunk_end, api_key)
         if prices is None:
-            print(f"{chunk_start.date()} to {chunk_end.date()}: gave up after {RETRIES} attempts")
+            print(f"{chunk_start.date()} to {chunk_end.date()}: gave up")
+            if not any_ok:
+                print("The first request failed, so the download stops here. Check the token "
+                      "and your connection, then try again.")
+                break
         else:
+            any_ok = True
             rows = to_rows(prices)
             with conn:
                 conn.executemany(

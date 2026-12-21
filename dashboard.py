@@ -8,16 +8,23 @@ day-ahead prices (ENTSO-E, DE-LU).
 Run from the project folder:
     streamlit run dashboard.py
 
-Needs prices.db (from cache_prices.py). The scenario engine is planner.py.
+Prices are not shipped with the code. On first start the app downloads them
+from ENTSO-E into a local prices.db (via cache_prices.py) and refreshes them
+every few hours. It needs an ENTSO-E token: in .env locally, or as the secret
+ENTSOE_API_KEY on Streamlit Cloud. The scenario engine is planner.py.
 """
 
+import os
 import sqlite3
+import threading
+import time
 from html import escape
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
+from cache_prices import cache_prices
 from planner import MODELS, Scenario, charging_blocks, plan_night, simulate
 
 st.set_page_config(page_title="Fleet Charging Planner", page_icon="⚡", layout="wide",
@@ -90,6 +97,59 @@ alt.themes.enable("planner")
 
 # ---------- data ----------
 
+REFRESH_HOURS = 3          # how often a running app checks ENTSO-E for new prices
+_download_lock = threading.Lock()
+
+
+def api_key_available():
+    """Copy the token from Streamlit secrets into the environment, if it is there."""
+    try:
+        key = st.secrets.get("ENTSOE_API_KEY")
+    except Exception:          # no secrets file at all (normal when running locally)
+        key = None
+    if key:
+        os.environ["ENTSOE_API_KEY"] = key
+    return bool(key or os.getenv("ENTSOE_API_KEY") or os.path.exists(".env"))
+
+
+def db_age_hours():
+    if not os.path.exists(DB_PATH):
+        return None
+    return (time.time() - os.path.getmtime(DB_PATH)) / 3600
+
+
+def ensure_prices():
+    """Download prices on first start, then refresh the last 14 days every few hours."""
+    age = db_age_hours()
+    if age is not None and age < REFRESH_HOURS:
+        return
+    if not api_key_available():
+        if age is None:
+            st.error("No price data yet, and no ENTSO-E token to download it. Add your token "
+                     "to .env (locally) or as the secret ENTSOE_API_KEY (Streamlit Cloud).")
+            st.stop()
+        return                 # keep using the prices we have
+    with _download_lock:
+        if db_age_hours() is not None and db_age_hours() < REFRESH_HOURS:
+            return             # another session refreshed while we waited
+        if age is None:
+            with st.spinner("Downloading a year of day-ahead prices from ENTSO-E "
+                            "(first start only, about a minute)..."):
+                cache_prices()
+            with sqlite3.connect(DB_PATH) as conn:
+                n = conn.execute("SELECT COUNT(*) FROM day_ahead_prices").fetchone()[0]
+            if n == 0:
+                os.remove(DB_PATH)
+                st.error("Could not download prices from ENTSO-E. Check the token, or try "
+                         "again in a few minutes if the platform is down.")
+                st.stop()
+        else:
+            start = (pd.Timestamp.now(tz=TZ) - pd.Timedelta(days=14)).date()
+            cache_prices(start_date=str(start))
+        os.utime(DB_PATH)      # mark as checked even if nothing new arrived
+        load_prices.clear()
+
+
 @st.cache_data
 def load_prices():
     with sqlite3.connect(DB_PATH) as conn:
@@ -103,11 +163,13 @@ def load_prices():
 
 
 @st.cache_data(show_spinner=False)
-def run(sc: Scenario):
+def run(sc: Scenario, prices_until):
+    # prices_until is only part of the cache key, so results refresh with new prices
     prices, missing = load_prices()
     return simulate(prices, sc, missing)
 
 
+ensure_prices()
 prices, missing = load_prices()
 first_day, last_day = prices.index.min().date(), prices.index.max().date()
 
@@ -191,7 +253,7 @@ sc = Scenario(n_vehicles=n_vehicles, mix=mix, charger_kw=charger_kw, daily_use_p
               ready_margin_min=margin)
 
 with st.spinner("Optimising every night of the period..."):
-    res = run(sc)
+    res = run(sc, str(prices.index.max()))
 nights, profile, fleet = res["nights"], res["profile"], res["fleet"]
 
 # ---------- header and answer ----------
@@ -200,7 +262,7 @@ st.markdown(f"""
 <div class="topbar">
   <div><div class="product">Fleet Charging Planner</div>
   <div class="tagline">What does price-aware overnight charging save an electric fleet?</div></div>
-  <div class="badge">Real German day-ahead prices · ENTSO-E · 15-minute resolution</div>
+  <div class="badge">Real German day-ahead prices · Source: ENTSO-E Transparency Platform</div>
 </div>""", unsafe_allow_html=True)
 
 st.caption("Start with a typical fleet in the panel on the left, then adjust the number of "
@@ -488,7 +550,10 @@ with tab_method:
             hide_index=True, use_container_width=True)
         st.markdown(
             "#### Data and code\n"
-            "Prices: ENTSO-E Transparency Platform, bidding zone DE-LU (10Y1001A1001A82H), "
-            "15-minute resolution.\n\n"
+            "Source of the price data: ENTSO-E Transparency Platform "
+            "(transparency.entsoe.eu), day-ahead prices, bidding zone DE-LU "
+            "(10Y1001A1001A82H), 15-minute resolution. The prices themselves are not "
+            "redistributed; the app fetches them from ENTSO-E and shows only charts and "
+            "results derived from them.\n\n"
             "[Source code on GitHub](https://github.com/KayO5512/ev-fleet-charging-signal) · "
             "built with Python, Pyomo, HiGHS and Streamlit.")
