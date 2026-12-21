@@ -1,15 +1,15 @@
-# ⚡ When should an electric fleet charge?
+# ⚡ Fleet Charging Planner
 
-**Same 5 vans. Same energy. Same departure times. 27% cheaper to charge, just by choosing *when*.**
+**What does price-aware overnight charging save an electric fleet?**
 
-This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in SQLite, schedules overnight charging for a small electric delivery fleet with Pyomo and HiGHS, and shows the resulting charging signal and savings on a Streamlit dashboard.
+This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in SQLite, plans cost-minimal overnight charging for an electric fleet with Pyomo and HiGHS, and compares it with charging on arrival. The interactive planner lets you set your own fleet size, vehicle mix, charger power, schedules, grid connection limit and grid fees, and recalculates the savings for every night of the year.
 
 <!-- Replace with a screenshot or GIF of the dashboard -->
 ![Dashboard](docs/dashboard.gif)
 
 **Live demo:** [open the dashboard](https://ev-fleet-charging-signal-6k375q62ylyvcegbrnqmig.streamlit.app)
 
-## Results (1 January to 20 December 2026)
+## Reference results: 5 vans, 1 January to 20 December 2026
 
 | | Charge on arrival | Optimised | Difference |
 |---|---|---|---|
@@ -36,7 +36,8 @@ fleet.py ──► sessions.csv ────────────────
 | 2 | `fleet.py` | Builds one overnight charging session per van per night and saves `sessions.csv`. |
 | 3 | `baseline.py` | Charges every van at full power from plug-in. This is the reference. |
 | 4 | `optimise.py` | Linear programme: minimise cost subject to each van's energy need, charger power and plug-in window. Optional depot connection limit. |
-| 5 | `dashboard.py` | Streamlit dashboard, including a live "what if the depot connection were limited?" re-optimisation. |
+| 5 | `planner.py` | Fast scenario engine for the dashboard: exact cheapest-slot filling without a grid limit, one HiGHS linear programme per night with a limit. |
+| 6 | `dashboard.py` | The interactive Fleet Charging Planner (Streamlit). |
 
 **The model.** For every session *s* and 15-minute slot *t* in its plug-in window, choose the energy drawn *x(s,t)*:
 
