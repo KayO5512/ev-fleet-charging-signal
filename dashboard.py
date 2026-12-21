@@ -8,9 +8,9 @@ day-ahead prices (ENTSO-E, DE-LU).
 Run from the project folder:
     streamlit run dashboard.py
 
-Prices are not shipped with the code. On first start the app downloads them
-from ENTSO-E into a local prices.db (via cache_prices.py) and refreshes them
-every few hours. It needs an ENTSO-E token: in .env locally, or as the secret
+Prices are not shipped with the code. On first start the app fetches the last
+7 days from ENTSO-E (so tonight's plan shows at once) and loads the rest of the
+year in the background into a local prices.db; then it refreshes every few hours. It needs an ENTSO-E token: in .env locally, or as the secret
 ENTSOE_API_KEY on Streamlit Cloud. The scenario engine is planner.py.
 """
 
@@ -112,46 +112,94 @@ def api_key_available():
     return bool(key or os.getenv("ENTSOE_API_KEY") or os.path.exists(".env"))
 
 
+HISTORY_START = "2026-01-01"   # the savings tabs replay every night from this date
+QUICK_DAYS = 7                 # first start: fetch only this many recent days, then the rest
+
+
 def db_age_hours():
     if not os.path.exists(DB_PATH):
         return None
     return (time.time() - os.path.getmtime(DB_PATH)) / 3600
 
 
-def ensure_prices():
-    """Download prices on first start, then refresh the last 14 days every few hours."""
-    age = db_age_hours()
-    if age is not None and age < REFRESH_HOURS:
+def db_info():
+    """Number of rows and first local day in prices.db (cheap, used as a cache key)."""
+    with sqlite3.connect(DB_PATH) as conn:
+        n, first = conn.execute(
+            "SELECT COUNT(*), MIN(timestamp_utc) FROM day_ahead_prices").fetchone()
+    first_day = pd.Timestamp(first).tz_convert(TZ).date() if first else None
+    return n, first_day
+
+
+@st.cache_resource
+def history_loader():
+    """One background download of the full history, shared by all visitors."""
+    return {"thread": None}
+
+
+def history_complete():
+    _, first_day = db_info()
+    return first_day is not None and first_day <= pd.Timestamp(HISTORY_START).date()
+
+
+def history_loading():
+    t = history_loader()["thread"]
+    return t is not None and t.is_alive()
+
+
+def start_history_download():
+    """Fetch everything before the oldest stored day, in a background thread."""
+    state = history_loader()
+    if history_complete() or history_loading():
         return
-    if not api_key_available():
-        if age is None:
-            st.error("No price data yet, and no ENTSO-E token to download it. Add your token "
-                     "to .env (locally) or as the secret ENTSOE_API_KEY (Streamlit Cloud).")
-            st.stop()
-        return                 # keep using the prices we have
-    with _download_lock:
-        if db_age_hours() is not None and db_age_hours() < REFRESH_HOURS:
-            return             # another session refreshed while we waited
-        if age is None:
-            with st.spinner("Downloading a year of day-ahead prices from ENTSO-E "
-                            "(first start only, about a minute)..."):
-                cache_prices()
-            with sqlite3.connect(DB_PATH) as conn:
-                n = conn.execute("SELECT COUNT(*) FROM day_ahead_prices").fetchone()[0]
-            if n == 0:
-                os.remove(DB_PATH)
-                st.error("Could not download prices from ENTSO-E. Check the token, or try "
-                         "again in a few minutes if the platform is down.")
-                st.stop()
-        else:
-            start = (pd.Timestamp.now(tz=TZ) - pd.Timedelta(days=14)).date()
-            cache_prices(start_date=str(start))
-        os.utime(DB_PATH)      # mark as checked even if nothing new arrived
-        load_prices.clear()
+    _, first_day = db_info()
+
+    def work():
+        try:
+            cache_prices(start_date=HISTORY_START, end_date=str(first_day))
+        except Exception as e:   # never let a failed download crash the app
+            print(f"Background price download failed: {type(e).__name__}")
+
+    state["thread"] = threading.Thread(target=work, daemon=True)
+    state["thread"].start()
+
+
+def ensure_prices():
+    """
+    First start: fetch the last few days, so tonight's plan shows within seconds,
+    then load the full year in the background for the savings figures.
+    Afterwards: refresh the last 14 days every few hours.
+    """
+    age = db_age_hours()
+    has_key = api_key_available()
+    if age is None and not has_key:
+        st.error("No price data yet, and no ENTSO-E token to download it. Add your token "
+                 "to .env (locally) or as the secret ENTSOE_API_KEY (Streamlit Cloud).")
+        st.stop()
+    if has_key and (age is None or age >= REFRESH_HOURS):
+        with _download_lock:
+            age = db_age_hours()
+            if age is None:
+                with st.spinner("Fetching the latest day-ahead prices from ENTSO-E..."):
+                    start = (pd.Timestamp.now(tz=TZ) - pd.Timedelta(days=QUICK_DAYS)).date()
+                    cache_prices(start_date=str(start))
+                if db_info()[0] == 0:
+                    os.remove(DB_PATH)
+                    st.error("Could not download prices from ENTSO-E. Check the token, or "
+                             "try again in a few minutes if the platform is down.")
+                    st.stop()
+                os.utime(DB_PATH)
+            elif age >= REFRESH_HOURS:
+                start = (pd.Timestamp.now(tz=TZ) - pd.Timedelta(days=14)).date()
+                cache_prices(start_date=str(start))
+                os.utime(DB_PATH)   # mark as checked even if nothing new arrived
+    if has_key:
+        start_history_download()
 
 
 @st.cache_data
-def load_prices():
+def load_prices(db_key):
+    # db_key (row count, first day) is only part of the cache key: new rows mean a reload
     with sqlite3.connect(DB_PATH) as conn:
         df = pd.read_sql("SELECT timestamp_utc, price_eur_mwh FROM day_ahead_prices", conn)
         missing = pd.read_sql("SELECT day FROM missing_days", conn)["day"]
@@ -163,14 +211,14 @@ def load_prices():
 
 
 @st.cache_data(show_spinner=False)
-def run(sc: Scenario, prices_until):
-    # prices_until is only part of the cache key, so results refresh with new prices
-    prices, missing = load_prices()
+def run(sc: Scenario, db_key):
+    prices, missing = load_prices(db_key)
     return simulate(prices, sc, missing)
 
 
 ensure_prices()
-prices, missing = load_prices()
+DB_KEY = db_info()
+prices, missing = load_prices(DB_KEY)
 first_day, last_day = prices.index.min().date(), prices.index.max().date()
 
 # ---------- control panel ----------
@@ -253,7 +301,7 @@ sc = Scenario(n_vehicles=n_vehicles, mix=mix, charger_kw=charger_kw, daily_use_p
               ready_margin_min=margin)
 
 with st.spinner("Optimising every night of the period..."):
-    res = run(sc, str(prices.index.max()))
+    res = run(sc, DB_KEY)
 nights, profile, fleet = res["nights"], res["profile"], res["fleet"]
 
 # ---------- header and answer ----------
@@ -268,6 +316,20 @@ st.markdown(f"""
 st.caption("Start with a typical fleet in the panel on the left, then adjust the number of "
            "vehicles, chargers and schedules. Every figure below is recalculated for every night "
            "of the chosen period.")
+
+@st.fragment(run_every=5)
+def history_notice():
+    """While the year is loading, say so, and reload the page once it is there."""
+    if history_loading():
+        st.info(f"Showing tonight's plan from the latest prices, since {first_day:%d %b}. "
+                "The full year for the savings figures is loading in the background "
+                "and the page updates by itself in about a minute.")
+    elif db_info() != DB_KEY:
+        st.rerun(scope="app")
+
+
+if not history_complete():
+    history_notice()
 
 if nights.empty:
     st.warning("No complete nights in this period. Choose a longer period.")

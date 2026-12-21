@@ -74,7 +74,7 @@ You need a free ENTSO-E API token. Register at [transparency.entsoe.eu](https://
 streamlit run dashboard.py
 ```
 
-On first start the dashboard downloads a year of prices into a local `prices.db` (about a minute), and after that refreshes the last 14 days every few hours. To run the reference pipeline from the command line:
+On first start the dashboard fetches the last 7 days of prices, so tonight's charging plan appears within seconds, and loads the rest of the year into a local `prices.db` in the background (about a minute) for the savings figures. After that it refreshes the last 14 days every few hours. To run the reference pipeline from the command line:
 
 ```bash
 python cache_prices.py
