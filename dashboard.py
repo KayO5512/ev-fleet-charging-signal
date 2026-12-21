@@ -20,7 +20,8 @@ import streamlit as st
 from baseline import add_cost, baseline_schedule
 from optimise import build_model, extract_schedule, session_slots, solve
 
-st.set_page_config(page_title="Fleet charging signal", page_icon="⚡", layout="wide")
+st.set_page_config(page_title="Fleet charging signal", page_icon="⚡", layout="wide",
+                   initial_sidebar_state="collapsed")
 
 DB_PATH = "prices.db"
 TZ = "Europe/Berlin"
@@ -76,33 +77,85 @@ energy_mwh = base["energy_kwh"].sum() / 1000
 saving = cost_b - cost_o
 n_veh = sessions["vehicle_id"].nunique()
 
-# ---------- header ----------
+# ---------- look and feel ----------
 
-st.title("⚡ When should an electric fleet charge?")
-st.markdown(
-    f"#### Same {n_veh} vans. Same energy. Same departure times. "
-    f"**{saving / cost_b:.0%} cheaper**, just by choosing *when* to charge."
-)
-st.caption(
-    f"German day-ahead prices (ENTSO-E, bidding zone DE-LU), "
-    f"{prices.index.min().date()} to {(prices.index.max() - pd.Timedelta(minutes=45)).date()}, "
-    f"{len(sessions):,} overnight charging sessions, optimised with Pyomo and HiGHS."
-)
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+html, body, [class*="css"], .stMarkdown, .stMetric, button, input { font-family: 'Inter', sans-serif; }
+#MainMenu, footer, header [data-testid="stToolbar"] { visibility: hidden; }
+.block-container { padding-top: 1.5rem; max-width: 1200px; }
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Saved", f"{saving:,.0f} EUR", f"{saving / cost_b:.1%} vs charging on arrival",
-          border=True)
-c2.metric("Per van", f"{saving / n_veh:,.0f} EUR", "over the period", delta_color="off",
-          border=True)
-c3.metric("Price paid, optimised", f"{cost_o / energy_mwh:.0f} EUR/MWh",
-          f"{cost_o / energy_mwh - cost_b / energy_mwh:.0f} vs on arrival",
-          delta_color="inverse", border=True)
-c4.metric("Market average", f"{prices.mean():.0f} EUR/MWh",
-          "the optimiser beats the market" if cost_o / energy_mwh < prices.mean() else None,
-          delta_color="off", border=True)
+.hero { background: linear-gradient(135deg, #0b1f3a 0%, #12355f 60%, #1d5fa8 100%);
+        border-radius: 18px; padding: 2.4rem 2.6rem 2.2rem; color: #ffffff; margin-bottom: 1.2rem; }
+.hero .eyebrow { font-size: .78rem; font-weight: 600; letter-spacing: .14em; text-transform: uppercase;
+                 color: #9cc4f2; margin-bottom: .6rem; }
+.hero h1 { font-size: 2.5rem; line-height: 1.15; font-weight: 800; margin: 0 0 .7rem; color: #ffffff; padding: 0; }
+.hero h1 em { font-style: normal; color: #7fb6f5; }
+.hero p { font-size: 1.05rem; color: #d6e4f5; margin: 0; max-width: 46rem; }
+
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 0 0 1.6rem; }
+.kpi { background: #ffffff; border: 1px solid #e4e7ec; border-radius: 14px; padding: 1.1rem 1.2rem; }
+.kpi .label { font-size: .8rem; font-weight: 600; color: #666666; text-transform: uppercase; letter-spacing: .06em; }
+.kpi .value { font-size: 1.9rem; font-weight: 800; color: #191919; margin: .25rem 0 .15rem; }
+.kpi .note { font-size: .85rem; color: #666666; }
+.kpi.accent { border-color: #257de0; box-shadow: 0 0 0 1px #257de0 inset; }
+.kpi.accent .value { color: #1d63b8; }
+@media (max-width: 800px) { .kpis { grid-template-columns: repeat(2, 1fr); } .hero h1 { font-size: 1.8rem; } }
+
+.stTabs [data-baseweb="tab-list"] { gap: 6px; border-bottom: none; }
+.stTabs [role="tab"] { background: #ffffff; border: 1px solid #e4e7ec; border-radius: 999px;
+                             padding: .4rem 1.1rem; height: auto; margin-bottom: .6rem; }
+.stTabs [role="tab"] p { font-weight: 600; }
+.stTabs [role="tab"][aria-selected="true"] { background: #0b1f3a; border-color: #0b1f3a; }
+.stTabs [role="tab"][aria-selected="true"] p { color: #ffffff; }
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display: none; }
+[data-testid="stMetric"] { background: #ffffff; border: 1px solid #e4e7ec; border-radius: 14px; padding: .8rem 1rem; }
+</style>
+""", unsafe_allow_html=True)
+
+# Consistent chart styling
+alt.themes.register("fleet", lambda: {"config": {
+    "font": "Inter",
+    "view": {"stroke": None},
+    "axis": {"labelColor": "#666666", "titleColor": "#666666", "gridColor": "#eef0f3",
+             "domainColor": "#d0d4da", "tickColor": "#d0d4da", "labelFontSize": 12,
+             "titleFontSize": 12, "titleFontWeight": 500},
+    "legend": {"labelColor": "#191919", "labelFontSize": 12},
+    "title": {"anchor": "start", "fontSize": 14, "fontWeight": 600, "color": "#191919"},
+}})
+alt.themes.enable("fleet")
+
+# ---------- hero and headline numbers ----------
+
+period = (f"{prices.index.min():%d %b} to "
+          f"{(prices.index.max() - pd.Timedelta(minutes=45)):%d %b %Y}")
+st.markdown(f"""
+<div class="hero">
+  <div class="eyebrow">Smart charging for electric fleets</div>
+  <h1>Same {n_veh} vans. Same energy.<br><em>{saving / cost_b:.0%} cheaper</em> to charge.</h1>
+  <p>The only change is <b>when</b> they charge. This tool reads German day-ahead electricity
+  prices, plans every van's overnight charging at the cheapest quarter-hours, and measures the
+  saving against plugging in and charging straight away.</p>
+</div>
+<div class="kpis">
+  <div class="kpi accent"><div class="label">Saved</div>
+    <div class="value">{saving:,.0f} EUR</div>
+    <div class="note">{saving / cost_b:.1%} less than charging on arrival</div></div>
+  <div class="kpi"><div class="label">Per van</div>
+    <div class="value">{saving / n_veh:,.0f} EUR</div>
+    <div class="note">{period}</div></div>
+  <div class="kpi"><div class="label">Price paid</div>
+    <div class="value">{cost_o / energy_mwh:.0f} <span style="font-size:1rem;font-weight:600">EUR/MWh</span></div>
+    <div class="note">down from {cost_b / energy_mwh:.0f} when charging on arrival</div></div>
+  <div class="kpi"><div class="label">Market average</div>
+    <div class="value">{prices.mean():.0f} <span style="font-size:1rem;font-weight:600">EUR/MWh</span></div>
+    <div class="note">{"the optimised fleet pays less than the market" if cost_o / energy_mwh < prices.mean() else "same period, all hours"}</div></div>
+</div>
+""", unsafe_allow_html=True)
 
 tab_night, tab_year, tab_vans, tab_how = st.tabs(
-    ["🌙 One night", "📅 The year", "🚐 The vans", "⚙️ How it works"])
+    ["One night", "The year", "The vans", "How it works"])
 
 # ---------- tab 1: one night, with a live what-if ----------
 
@@ -220,8 +273,7 @@ with tab_year:
     per_ses["night"] = per_ses["arrival"].dt.strftime("%d %b")
     per_ses = per_ses.drop(columns=["arrival", "departure"])
 
-    st.altair_chart(
-        alt.Chart(per_ses).mark_circle(size=40, opacity=0.6, stroke="white", strokeWidth=1).encode(
+    dots = alt.Chart(per_ses).mark_circle(size=40, opacity=0.6, stroke="white", strokeWidth=1).encode(
             x=alt.X("window_used_pct:Q", title="Share of the plug-in window needed to charge (%)",
                     scale=alt.Scale(zero=False)),
             y=alt.Y("saving_pct:Q", title="Saving vs charging on arrival (%)"),
@@ -233,11 +285,15 @@ with tab_year:
                      alt.Tooltip("night:N", title="Night"),
                      alt.Tooltip("window_used_pct:Q", title="Window needed (%)", format=".0f"),
                      alt.Tooltip("saving_pct:Q", title="Saving (%)", format=".0f")],
-        ).properties(height=340),
-        use_container_width=True,
-    )
+        )
+    trend = alt.Chart(per_ses).transform_loess(
+        "window_used_pct", "saving_pct", bandwidth=0.5
+    ).mark_line(color="#191919", strokeWidth=2, strokeDash=[6, 4]).encode(
+        x="window_used_pct:Q", y="saving_pct:Q")
+    st.altair_chart((dots + trend).properties(height=340), use_container_width=True)
     st.caption("Each dot is one van on one night. A van that needs most of its plug-in window "
-               "just to fill up has little room to wait for cheap hours, so it saves less.")
+               "just to fill up has little room to wait for cheap hours, so it saves less. "
+               "The dashed line shows the trend.")
 
 # ---------- tab 3: the vans ----------
 
@@ -253,13 +309,16 @@ with tab_vans:
     per_vehicle["Saved (EUR)"] = per_vehicle["On arrival (EUR)"] - per_vehicle["Optimised (EUR)"]
     per_vehicle["Saved (%)"] = 100 * per_vehicle["Saved (EUR)"] / per_vehicle["On arrival (EUR)"]
 
-    cols = st.columns(len(per_vehicle))
-    for col, (vid, row) in zip(cols, per_vehicle.iterrows()):
-        with col.container(border=True):
-            st.markdown(f"**{vid}**  \n{row['Model']}")
-            st.metric("Saved", f"{row['Saved (EUR)']:,.0f} EUR", f"{row['Saved (%)']:.0f}%")
-            st.caption(f"{row['Battery (kWh)']:.0f} kWh battery, "
-                       f"{row['Charger (kW)']:.0f} kW charger")
+    cards = "".join(
+        f'<div class="kpi"><div class="label">{vid}</div>'
+        f'<div style="font-weight:600;margin-top:.2rem">{row["Model"]}</div>'
+        f'<div class="value">{row["Saved (EUR)"]:,.0f} EUR</div>'
+        f'<div class="note"><b>{row["Saved (%)"]:.0f}% saved</b><br>'
+        f'{row["Battery (kWh)"]:.0f} kWh battery, {row["Charger (kW)"]:.0f} kW charger</div></div>'
+        for vid, row in per_vehicle.iterrows()
+    )
+    st.markdown(f'<div class="kpis" style="grid-template-columns:repeat({len(per_vehicle)},1fr)">'
+                f'{cards}</div>', unsafe_allow_html=True)
 
     st.dataframe(
         per_vehicle.round(0),
