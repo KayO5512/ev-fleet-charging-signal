@@ -15,6 +15,7 @@ ENTSOE_API_KEY on Streamlit Cloud. The scenario engine is planner.py.
 """
 
 import os
+from dataclasses import replace
 import sqlite3
 import threading
 import time
@@ -25,7 +26,8 @@ import pandas as pd
 import streamlit as st
 
 from cache_prices import cache_prices
-from planner import MODELS, Scenario, charging_blocks, make_tariff, plan_night, simulate
+from planner import (MODELS, Scenario, _nights, charging_blocks, make_tariff, plan_night,
+                     simulate)
 
 st.set_page_config(page_title="Fleet Charging Planner", page_icon="⚡", layout="wide",
                    initial_sidebar_state="expanded")
@@ -64,11 +66,10 @@ section[data-testid="stSidebar"] input {{ color: #191919 !important; -webkit-tex
 .topbar .badge {{ font-size: .75rem; color: #1d63b8; background: #e8f1fc; border-radius: 999px;
                  padding: .3rem .75rem; font-weight: 600; white-space: nowrap; }}
 
-.answer {{ background: linear-gradient(135deg, {NAVY} 0%, #12355f 60%, #1d5fa8 100%);
-          border-radius: 16px; padding: 1.6rem 2rem; color: #ffffff; margin-bottom: 1rem; }}
-.answer .q {{ font-size: .78rem; letter-spacing: .14em; text-transform: uppercase; color: #9cc4f2; }}
-.answer .a {{ font-size: 1.55rem; line-height: 1.35; font-weight: 700; margin-top: .4rem; }}
-.answer .a b {{ color: #7fb6f5; }}
+.planhead {{ margin: .2rem 0 .6rem; }}
+.planhead .eyebrow {{ font-size: .75rem; letter-spacing: .14em; text-transform: uppercase;
+                     color: #1d63b8; font-weight: 700; }}
+.planhead .title {{ font-size: 1.35rem; font-weight: 700; color: {NAVY}; margin-top: .15rem; }}
 
 .kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 1.4rem; }}
 .kpi {{ background: #ffffff; border: 1px solid #e4e7ec; border-radius: 14px; padding: 1rem 1.1rem; }}
@@ -76,6 +77,8 @@ section[data-testid="stSidebar"] input {{ color: #191919 !important; -webkit-tex
 .kpi .value {{ font-size: 1.6rem; font-weight: 800; color: #191919; margin: .3rem 0 .1rem; }}
 .kpi .unit {{ font-size: .9rem; font-weight: 600; }}
 .kpi .note {{ font-size: .8rem; color: #666666; }}
+.kpi .good {{ color: #1a7f4b; font-weight: 600; }}
+.kpi.warn {{ border-color: #f0b429; background: #fffaf0; }}
 @media (max-width: 900px) {{ .kpis {{ grid-template-columns: repeat(2, 1fr); }} }}
 
 .stTabs [role="tab"] {{ background: #ffffff; border: 1px solid #e4e7ec; border-radius: 999px;
@@ -249,12 +252,14 @@ if "n" not in st.session_state:
     st.session_state["preset"] = "Urban delivery depot"
     apply_preset()
 
-with st.sidebar:
-    st.markdown("### ⚡ Configure your fleet")
-    st.selectbox("Start from a typical fleet", list(PRESETS), key="preset", on_change=apply_preset,
-                 help="Fills in typical values. Adjust anything below afterwards.")
+FLAT, OWN = "Flat grid fee (no time-of-use rates)", "Custom time-of-use rates"
 
-    st.markdown("## Fleet")
+with st.sidebar:
+    st.markdown("### Fleet setup")
+    st.selectbox("Fleet profile", list(PRESETS), key="preset", on_change=apply_preset,
+                 help="Fills in typical values for this kind of operation. Adjust anything below.")
+
+    st.markdown("## Vehicles")
     n_vehicles = st.slider("Number of vehicles", 1, 200, key="n")
     mix_choice = st.selectbox(
         "Vehicle mix", ["Mixed delivery fleet"] + list(MODELS), key="mix",
@@ -269,101 +274,102 @@ with st.sidebar:
                                   key="charger",
                                   help="All three van models accept up to 11 kW AC, so 22 kW "
                                        "chargers do not charge them faster.")
-    limit_on = st.toggle("Limit the depot's grid connection", value=False,
-                         help="The total power all chargers may draw at once. Relevant for "
-                              "larger depots, which pay a yearly charge on their highest peak.")
+    limit_on = st.toggle("Cap total depot load", value=False,
+                         help="The most power all chargers together may draw at once, for "
+                              "example the size of the grid connection.")
     depot_limit = None
     if limit_on:
-        depot_limit = st.slider("Grid connection (kW)", 10, int(n_vehicles * 11),
+        depot_limit = st.slider("Depot load cap (kW)", 10, int(n_vehicles * 11),
                                 max(10, int(n_vehicles * 11 * 0.6)), step=5)
 
-    st.markdown("## Schedule")
+    st.markdown("## Shift pattern")
     arrive = st.slider("Vehicles return between", 12, 23, key="arrive", format="%d:00")
     depart = st.slider("Vehicles leave between", 3, 11, key="depart", format="%d:00")
-    margin = st.select_slider("Finish charging before departure", [0, 15, 30, 60, 90, 120], 0,
-                              format_func=lambda m: "at departure" if m == 0 else f"{m} min early",
+    margin = st.select_slider("Ready before departure", [0, 15, 30, 60, 90, 120], 0,
+                              format_func=lambda m: "on time" if m == 0 else f"{m} min early",
                               help="A safety buffer: every vehicle is fully charged this long "
                                    "before it is due to leave.")
     weekdays_only = st.toggle("Weekdays only", key="weekdays")
 
-    st.markdown("## Costs")
-    OFF, OWN = "Off (wholesale prices only)", "Enter your own rates"
-    fee_options = [OFF] + [f"{r.state} – {r.operator}" for r in GRID_FEES.itertuples()] + [OWN]
+    st.markdown("## Tariff")
+    fee_options = [FLAT] + [f"{r.state} · {r.operator}" for r in GRID_FEES.itertuples()] + [OWN]
     fee_choice = st.selectbox(
-        "Time-variable grid fee (§14a Module 3)", fee_options,
-        help="Some grid operators charge less for electricity drawn at night and more in the "
-             "evening peak. The list shows one major operator per state with its 2026 rates.")
+        "Grid tariff", fee_options,
+        help="Many grid operators now charge less for power drawn at night and more in the "
+             "evening peak (§14a EnWG, Module 3). The list has one major operator per state "
+             "with its 2026 rates.")
     tariff, fee_label = None, None
     if fee_choice == OWN:
         c1, c2, c3 = st.columns(3)
-        ht = c1.number_input("High", 0.0, 50.0, 13.94, 0.1, format="%.2f")
-        stn = c2.number_input("Standard", 0.0, 50.0, 7.46, 0.1, format="%.2f")
-        nt = c3.number_input("Low", 0.0, 50.0, 2.61, 0.1, format="%.2f")
-        ht_w = st.text_input("High-rate windows", "17:15-20:15")
-        nt_w = st.text_input("Low-rate windows", "22:15-06:30")
-        qs = st.multiselect("Quarters with time-variable rates", [1, 2, 3, 4], [1, 2, 3, 4])
-        st.caption("Net ct/kWh. Windows as hh:mm-hh:mm, several separated by spaces.")
+        ht = c1.number_input("Peak", 0.0, 50.0, 13.94, 0.1, format="%.2f")
+        stn = c2.number_input("Normal", 0.0, 50.0, 7.46, 0.1, format="%.2f")
+        nt = c3.number_input("Off-peak", 0.0, 50.0, 2.61, 0.1, format="%.2f")
+        ht_w = st.text_input("Peak hours", "17:15-20:15")
+        nt_w = st.text_input("Off-peak hours", "22:15-06:30")
+        qs = st.multiselect("Quarters with time-of-use rates", [1, 2, 3, 4], [1, 2, 3, 4])
+        st.caption("Net ct/kWh. Hours as hh:mm-hh:mm, several separated by spaces.")
         try:
             tariff = make_tariff(ht, stn, nt, ht_w, nt_w, " ".join(map(str, qs)) or "0")
-            fee_label = "your own rates"
+            fee_label = "custom rates"
         except (ValueError, IndexError):
-            st.error("Could not read the time windows. Use the format 17:15-20:15.")
-    elif fee_choice != OFF:
+            st.error("Could not read the hours. Use the format 17:15-20:15.")
+    elif fee_choice != FLAT:
         row = GRID_FEES.iloc[fee_options.index(fee_choice) - 1]
         tariff = make_tariff(row.ht_ct, row.st_ct, row.nt_ct, row.ht_windows, row.nt_windows,
                              row.quarters)
         fee_label = row.operator
         q = row.quarters.split()
-        q_txt = "all year" if len(q) == 4 else "in quarters " + " and ".join(q) + " only"
-        st.caption(f"High {row.ht_ct} ct ({row.ht_windows.replace(' ', ', ')}), low {row.nt_ct} ct "
-                   f"({row.nt_windows.replace(' ', ', ')}), otherwise {row.st_ct} ct; "
-                   f"net, {q_txt}. [Price sheet]({row.source})"
+        q_txt = "all year" if len(q) == 4 else "Q" + " and Q".join(q) + " only"
+        st.caption(f"Peak {row.ht_ct} ct ({row.ht_windows.replace(' ', ', ')}) · off-peak "
+                   f"{row.nt_ct} ct ({row.nt_windows.replace(' ', ', ')}) · otherwise "
+                   f"{row.st_ct} ct · net, {q_txt} · [price sheet]({row.source})"
                    + (f" ({row.note})" if row.note else ""))
     if tariff is not None:
-        st.caption(f"Applies to sites with a smart meter and no registering power metering "
-                   f"(roughly under 100 MWh a year). Check with your grid operator. "
-                   f"[Rules: Bundesnetzagentur]({BNETZA_14A})")
-    extra = st.number_input("Other charges per kWh (EUR/MWh)", 0, 400, 0, step=10,
-                            help="Taxes, levies and supplier margin. Added to every MWh in both "
-                                 "strategies, so it leaves the euro saving unchanged and shows the "
-                                 "saving as a share of a fuller bill.")
-    period = st.date_input("Period", (first_day, last_day), min_value=first_day,
-                           max_value=last_day)
+        st.caption(f"For sites with a smart meter and no power metering, roughly under 100 MWh "
+                   f"a year. [Eligibility]({BNETZA_14A})")
+    extra = st.number_input("Other charges (EUR/MWh)", 0, 400, 0, step=10,
+                            help="Taxes, levies and supplier margin. Charged on every MWh either "
+                                 "way, so they change the bill but not the saving.")
 
-if not isinstance(period, tuple) or len(period) != 2:
-    st.info("Pick a start and an end date for the period.")
-    st.stop()
-
+# The scenario without a period: used for single nights. The savings report sets the period.
 sc = Scenario(n_vehicles=n_vehicles, mix=mix, charger_kw=charger_kw, daily_use_pct=daily_use,
               arrive_from=arrive[0], arrive_to=arrive[1], depart_from=depart[0],
               depart_to=depart[1], depot_limit_kw=depot_limit, weekdays_only=weekdays_only,
-              start=str(period[0]), end=str(period[1]), extra_eur_mwh=extra, tariff=tariff,
+              start=str(first_day), end=str(last_day), extra_eur_mwh=extra, tariff=tariff,
               ready_margin_min=margin)
+available = _nights(prices, replace(sc, weekdays_only=False), set(missing))
+if not available:
+    st.warning("Not enough price data yet for a full night. Try again in a minute.")
+    st.stop()
 
-with st.spinner("Optimising every night of the period..."):
-    res = run(sc, DB_KEY)
-nights, profile, fleet = res["nights"], res["profile"], res["fleet"]
+# ---------- header ----------
 
-# ---------- header and answer ----------
+now = pd.Timestamp.now(tz=TZ)
+current_night = (now - pd.Timedelta(hours=12)).date()   # the night vehicles are in (or enter) now
+latest = available[-1]
+
+
+def night_name(d):
+    """'Tonight', 'Tomorrow night', 'Last night' or None."""
+    return {current_night: "Tonight", current_night + pd.Timedelta(days=1): "Tomorrow night",
+            current_night - pd.Timedelta(days=1): "Last night"}.get(d)
+
 
 st.markdown(f"""
 <div class="topbar">
   <div><div class="product">Fleet Charging Planner</div>
-  <div class="tagline">What does price-aware overnight charging save an electric fleet?</div></div>
-  <div class="badge">Real German day-ahead prices · Source: ENTSO-E Transparency Platform</div>
+  <div class="tagline">Overnight charging schedules for electric fleets, planned on German
+  day-ahead prices</div></div>
+  <div class="badge">Prices: ENTSO-E day-ahead, DE-LU · available until
+  {prices.index.max() + pd.Timedelta(minutes=15):%a %d %b %H:%M}</div>
 </div>""", unsafe_allow_html=True)
 
-st.caption("Start with a typical fleet in the panel on the left, then adjust the number of "
-           "vehicles, chargers and schedules. Every figure below is recalculated for every night "
-           "of the chosen period.")
 
 @st.fragment(run_every=5)
 def history_notice():
     """While the year is loading, say so, and reload the page once it is there."""
     if history_loading():
-        st.info(f"Showing tonight's plan from the latest prices, since {first_day:%d %b}. "
-                "The full year for the savings figures is loading in the background "
-                "and the page updates by itself in about a minute.")
+        st.caption("Loading price history for the savings report in the background...")
     elif db_info() != DB_KEY:
         st.rerun(scope="app")
 
@@ -371,73 +377,8 @@ def history_notice():
 if not history_complete():
     history_notice()
 
-if nights.empty:
-    st.warning("No complete nights in this period. Choose a longer period.")
-    st.stop()
-
-cb, co = nights["cost_base"].sum(), nights["cost_opt"].sum()
-saving, share = cb - co, (cb - co) / cb if cb else 0
-energy = nights["energy_mwh"].sum()
-n_nights = len(nights)
-per_vehicle_year = saving / n_vehicles * 365 / n_nights
-peak_b, peak_o = nights["peak_base_kw"].max(), nights["peak_opt_kw"].max()
-unmet = nights["unmet_kwh"].sum()
-period_txt = f"{pd.Timestamp(period[0]):%d %b %Y} to {pd.Timestamp(period[1]):%d %b %Y}"
-fleet_txt = (f"{n_vehicles} {'vehicle' if n_vehicles == 1 else 'vehicles'}"
-             f" ({escape(mix_choice.lower() if mix_choice.startswith('Mixed') else mix_choice)})")
-
-short_share = unmet / (energy * 1000 + unmet) if energy else 0
-if short_share > 0.005:
-    # Savings would be flattering: the optimised plan buys less energy than the baseline
-    cause = (f"a {depot_limit:,.0f} kW grid connection" if depot_limit
-             else f"{charger_kw:g} kW chargers")
-    answer_txt = (f"With {cause}, {fleet_txt} cannot be fully "
-                  f"charged: <b>{short_share:.0%} of the energy needed is missing</b>. Raise the "
-                  f"grid connection or charger power before comparing costs.")
-else:
-    answer_txt = (f"Charging {fleet_txt} at the cheapest hours instead of on arrival would have "
-                  f"cut the electricity bill by <b>{saving:,.0f} EUR ({share:.0%})</b>, about "
-                  f"<b>{per_vehicle_year:,.0f} EUR per vehicle per year</b>.")
-    if tariff is not None:
-        fee_saving = nights["fee_base"].sum() - nights["fee_opt"].sum()
-        answer_txt += (f" Of this, <b>{fee_saving:,.0f} EUR</b> comes from lower grid fees "
-                       f"({escape(fee_label)}).")
-        annual_mwh = energy * 365 / n_nights
-        if annual_mwh > 100:
-            answer_txt += (f"<span style='display:block;margin-top:10px;font-size:14px;font-weight:400;line-height:1.4;opacity:0.85'>Note: this fleet uses "
-                           f"about {annual_mwh:,.0f} MWh a year. Above roughly 100 MWh a site "
-                           f"usually has power metering, and Module 3 then does not apply.</span>")
-
-st.markdown(f"""
-<div class="answer">
-  <div class="q">Your scenario · {period_txt}</div>
-  <div class="a">{answer_txt}</div>
-</div>
-<div class="kpis">
-  <div class="kpi"><div class="label">Cost, charge on arrival</div>
-    <div class="value">{cb:,.0f} <span class="unit">EUR</span></div>
-    <div class="note">{energy:,.1f} MWh over {n_nights} nights</div></div>
-  <div class="kpi"><div class="label">Cost, optimised</div>
-    <div class="value">{co:,.0f} <span class="unit">EUR</span></div>
-    <div class="note">same energy, same departure times</div></div>
-  <div class="kpi"><div class="label">Average price paid</div>
-    <div class="value">{co / energy:,.0f} <span class="unit">EUR/MWh</span></div>
-    <div class="note">vs {cb / energy:,.0f} charging on arrival</div></div>
-  <div class="kpi"><div class="label">Peak depot load</div>
-    <div class="value">{peak_o:,.0f} <span class="unit">kW</span></div>
-    <div class="note">vs {peak_b:,.0f} kW charging on arrival</div></div>
-  <div class="kpi"><div class="label">Vehicles ready on time</div>
-    <div class="value">{"100%" if unmet < 1 else f"{1 - unmet / (energy * 1000 + unmet):.1%}"}</div>
-    <div class="note">{"every vehicle reaches its charge" if unmet < 1 else f"{unmet:,.0f} kWh short, see the warning"}</div></div>
-</div>""", unsafe_allow_html=True)
-
-if unmet >= 1:
-    st.warning(f"Some vehicles cannot be fully charged before departure ({unmet:,.0f} kWh short "
-               f"over the period). Raise the grid connection or charger power, or lengthen the "
-               f"time at the depot.")
-
-tab_night, tab_when, tab_month, tab_method = st.tabs(
-    ["Charging plan", "When to charge", "Month by month", "Method and data"])
+tab_plan, tab_report, tab_patterns, tab_method = st.tabs(
+    ["Charging plan", "Savings report", "Price patterns", "Method and data"])
 
 
 def clock(minutes):
@@ -448,29 +389,66 @@ x_clock = alt.X("time:T", title=None,
                 axis=alt.Axis(format="%H:%M", grid=False, labelOverlap="greedy"))
 STRATEGY_COLOUR = alt.Scale(domain=["Optimised", "Charge on arrival"], range=[OPTIMISED, BASELINE])
 
-# ---------- charging plan for one night ----------
 
-with tab_night:
-    options = list(nights["night"])
-    latest = options[-1]
-    night = st.select_slider(
-        "Night", options=options, value=latest,
-        format_func=lambda d: d.strftime("%a %d %b %Y") + ("  (latest prices)" if d == latest else ""))
+def card(label, value, note="", tone=""):
+    return (f'<div class="kpi {tone}"><div class="label">{label}</div>'
+            f'<div class="value">{value}</div><div class="note">{note}</div></div>')
+
+
+# ---------- charging plan ----------
+
+with tab_plan:
+    head_l, head_r = st.columns([3, 1.3], vertical_alignment="bottom")
+    with head_r:
+        night = st.selectbox("Night", available[::-1][:60], index=0,
+                             format_func=lambda d: (f"{night_name(d)}, " if night_name(d) else "")
+                             + f"{d:%a %d %b}")
+    with head_l:
+        nxt = night + pd.Timedelta(days=1)
+        eyebrow = night_name(night) or ("Latest prices" if night == latest else "Past night")
+        st.markdown(f'<div class="planhead"><div class="eyebrow">{eyebrow}</div>'
+                    f'<div class="title">Charging plan, {night:%a %d %b} 12:00 to '
+                    f'{nxt:%a %d %b} 12:00</div></div>', unsafe_allow_html=True)
+    if latest <= current_night and now.hour < 14:
+        nxt_name = night_name(latest + pd.Timedelta(days=1))
+        st.caption(f"Prices for {nxt_name.lower() if nxt_name else 'the next night'} are "
+                   f"published around 13:00. Until then this shows the latest night with "
+                   f"complete prices.")
+
     plan = plan_night(prices, sc, night)
     blocks = charging_blocks(plan, "opt")
-    row = nights[nights["night"] == night].iloc[0]
+    p_all = plan["total"] + extra
+    opt_load, base_load = plan["opt"].sum(axis=0), plan["base"].sum(axis=0)
+    cost_opt = (opt_load * p_all).sum() / 1000
+    cost_base = (base_load * p_all).sum() / 1000
+    energy_kwh = opt_load.sum()
+    peak_kw = opt_load.max() / 0.25
+    short = plan["short"]
+    n_short = int((short > 0.5).sum())
+    first_start = blocks["start"].min() if len(blocks) else None
+    last_end = blocks["end"].max() if len(blocks) else None
 
-    st.markdown(f"##### Charging plan for the night of {night:%A %d %B %Y}")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Cost, charge on arrival", f"{row['cost_base']:,.2f} EUR")
-    c2.metric("Cost, this plan", f"{row['cost_opt']:,.2f} EUR")
-    c3.metric("Saved tonight", f"{row['cost_base'] - row['cost_opt']:,.2f} EUR")
-    dpeak = row['peak_opt_kw'] - row['peak_base_kw']
-    c4.metric("Peak depot load", f"{row['peak_opt_kw']:,.0f} kW",
-              f"{dpeak:+,.0f} kW vs on arrival" if abs(dpeak) >= 1 else "same as on arrival",
-              delta_color="inverse" if abs(dpeak) >= 1 else "off")
+    ready_txt = (f"all {n_vehicles} vehicles reach their charge" if n_short == 0
+                 else f"{n_short} of {n_vehicles} vehicles short, {short.sum():,.0f} kWh missing")
+    st.markdown('<div class="kpis">'
+                + card("Charging starts", f"{first_start:%H:%M}" if first_start is not None else "–",
+                       "first vehicle")
+                + card("Charging done", f"{last_end:%H:%M}" if last_end is not None else "–",
+                       ready_txt, "warn" if n_short else "")
+                + card("Energy", f"{energy_kwh:,.0f} <span class='unit'>kWh</span>",
+                       f"{n_vehicles} vehicles")
+                + card("Cost", f"{cost_opt:,.0f} <span class='unit'>EUR</span>",
+                       f"<span class='good'>{cost_base - cost_opt:,.0f} EUR less</span> than "
+                       f"charging on arrival")
+                + card("Peak load", f"{peak_kw:,.0f} <span class='unit'>kW</span>",
+                       f"cap {depot_limit:,.0f} kW" if depot_limit else
+                       f"{base_load.max() / 0.25:,.0f} kW if charging on arrival")
+                + "</div>", unsafe_allow_html=True)
+    if n_short:
+        st.warning(f"{n_short} vehicles cannot be fully charged before they leave. Raise the "
+                   f"depot load cap or charger power, or allow more time at the depot.")
 
-    # Per-vehicle timeline: grey = plugged in, blue = charging
+    # Timeline: price on top, one row per vehicle below (grey = plugged in, blue = charging)
     fl = plan["fleet"]
     t0 = plan["idx"][0]
     windows = pd.DataFrame({
@@ -478,62 +456,66 @@ with tab_night:
         "plug_in": [t0 + pd.Timedelta(minutes=m) for m in plan["arr"]],
         "leave": [t0 + pd.Timedelta(minutes=m) for m in plan["dep"]],
     })
-    show = list(fl["vehicle_id"][:60])
+    show = list(fl["vehicle_id"][:40])
     w = windows[windows["vehicle_id"].isin(show)].copy()
     bl = blocks[blocks["vehicle_id"].isin(show)].copy()
     for df, cols in ((w, ["plug_in", "leave"]), (bl, ["start", "end"])):
         for c in cols:
             df[c] = df[c].dt.tz_localize(None)
-    y = alt.Y("vehicle_id:N", title=None, sort=show, axis=alt.Axis(labelOverlap=False))
-    x_t = alt.X("plug_in:T", title=None, axis=alt.Axis(format="%H:%M", labelOverlap="greedy"))
-    plugged = alt.Chart(w).mark_bar(color="#e4e7ec", height=12, cornerRadius=3).encode(
-        x=x_t, x2="leave:T", y=y,
+    price_df = pd.DataFrame({"time": plan["idx"].tz_localize(None), "price": plan["total"],
+                             "load": opt_load / 0.25})
+    # Same time range and left margin for all three charts, so they line up
+    t_lo = (windows["plug_in"].min() - pd.Timedelta(hours=1)).tz_localize(None).floor("h")
+    t_hi = (windows["leave"].max() + pd.Timedelta(hours=1)).tz_localize(None).ceil("h")
+    price_df = price_df[(price_df["time"] >= t_lo) & (price_df["time"] <= t_hi)]
+    dom = alt.Scale(domain=[t_lo.isoformat(), t_hi.isoformat()])
+    x_axis = alt.Axis(format="%H:%M", labelOverlap="greedy", grid=False)
+    no_x = alt.Axis(format="%H:%M", labels=False, ticks=False, grid=False, domain=False)
+    y_ax = dict(tickCount=3, minExtent=56, maxExtent=56)
+    price_chart = alt.Chart(price_df).mark_line(interpolate="step-after", strokeWidth=2,
+                                                color=NEUTRAL).encode(
+        x=alt.X("time:T", title=None, scale=dom, axis=no_x),
+        y=alt.Y("price:Q", title=None, axis=alt.Axis(**y_ax)),
+        tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
+                 alt.Tooltip("price:Q", format=".1f",
+                             title="Price incl. grid fee" if tariff else "Day-ahead price")],
+    ).properties(height=170, title="Price" + (" incl. grid fee" if tariff else "") + " (EUR/MWh)")
+    y = alt.Y("vehicle_id:N", title=None, sort=show,
+              axis=alt.Axis(labelOverlap=False, minExtent=56, maxExtent=56))
+    plugged = alt.Chart(w).mark_bar(color="#e4e7ec", height=11, cornerRadius=3).encode(
+        x=alt.X("plug_in:T", title=None, scale=dom, axis=no_x), x2="leave:T", y=y,
         tooltip=[alt.Tooltip("vehicle_id:N", title="Vehicle"), alt.Tooltip("model:N", title="Model"),
                  alt.Tooltip("plug_in:T", format="%H:%M", title="Plugs in"),
                  alt.Tooltip("leave:T", format="%H:%M", title="Leaves")])
-    charging = alt.Chart(bl).mark_bar(color=OPTIMISED, height=12, cornerRadius=3).encode(
-        x="start:T", x2="end:T", y=y,
+    charging = alt.Chart(bl).mark_bar(color=OPTIMISED, height=11, cornerRadius=3).encode(
+        x=alt.X("start:T", scale=dom), x2="end:T", y=y,
         tooltip=[alt.Tooltip("vehicle_id:N", title="Vehicle"),
                  alt.Tooltip("start:T", format="%H:%M", title="Charge from"),
                  alt.Tooltip("end:T", format="%H:%M", title="to"),
                  alt.Tooltip("power_kw:Q", format=".1f", title="Average kW"),
                  alt.Tooltip("energy_kwh:Q", format=".1f", title="kWh")])
-    st.altair_chart((plugged + charging).properties(
-        height=max(160, 18 * len(show)),
-        title="When each vehicle charges (grey: plugged in, blue: charging)"),
-        width="stretch")
-    if n_vehicles > 60:
-        st.caption(f"Showing the first 60 of {n_vehicles} vehicles. The download has all of them.")
-
-    # Price and fleet load for the same night
-    load = pd.DataFrame({"time": plan["idx"].tz_localize(None), "price": plan["total"],
-                         "Charge on arrival": plan["base"].sum(axis=0) / 0.25,
-                         "Optimised": plan["opt"].sum(axis=0) / 0.25})
-    load_long = load.melt(id_vars=["time", "price"], var_name="strategy", value_name="kw")
-    p1 = alt.Chart(load).mark_line(interpolate="step-after", strokeWidth=2, color=NEUTRAL).encode(
-        x=alt.X("time:T", title=None, axis=alt.Axis(format="%H:%M", labelOverlap="greedy")),
-        y=alt.Y("price:Q", title="EUR/MWh"),
+    gantt = (plugged + charging).properties(
+        height=max(120, 17 * len(show)),
+        title="Vehicles (grey: plugged in, blue: charging)")
+    load_chart = alt.Chart(price_df).mark_area(interpolate="step-after", color=OPTIMISED,
+                                               opacity=0.25, line={"strokeWidth": 2}).encode(
+        x=alt.X("time:T", title=None, scale=dom, axis=x_axis),
+        y=alt.Y("load:Q", title=None, axis=alt.Axis(**y_ax)),
         tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
-                 alt.Tooltip("price:Q", format=".1f", title="Price")],
-    ).properties(height=150, title="Day-ahead price" + (" plus grid fee" if tariff else ""))
-    l1 = alt.Chart(load_long).mark_area(interpolate="step-after", opacity=0.3,
-                                        line={"strokeWidth": 2}).encode(
-        x=alt.X("time:T", title=None, axis=alt.Axis(format="%H:%M", labelOverlap="greedy")),
-        y=alt.Y("kw:Q", title="kW", stack=None),
-        color=alt.Color("strategy:N", title=None, scale=STRATEGY_COLOUR,
-                        legend=alt.Legend(orient="top")),
-        tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
-                 alt.Tooltip("strategy:N", title="Strategy"),
-                 alt.Tooltip("kw:Q", format=",.1f", title="Fleet load (kW)")],
-    ).properties(height=200, title="Fleet load")
-    layers = [l1]
+                 alt.Tooltip("load:Q", format=",.0f", title="Depot load (kW)")],
+    ).properties(height=170, title="Depot load (kW)")
     if depot_limit is not None:
-        layers.append(alt.Chart(pd.DataFrame({"kw": [depot_limit]})).mark_rule(
-            color="#191919", strokeDash=[6, 4]).encode(y="kw:Q"))
-    st.altair_chart(alt.vconcat(p1, alt.layer(*layers)).resolve_scale(x="shared"),
-                    width="stretch")
+        load_chart = load_chart + alt.Chart(pd.DataFrame({"load": [depot_limit]})).mark_rule(
+            color="#191919", strokeDash=[6, 4]).encode(y="load:Q")
+    with st.container(border=True):
+        st.altair_chart(price_chart, width="stretch")
+        st.altair_chart(gantt, width="stretch")
+        st.altair_chart(load_chart, width="stretch")
+        if n_vehicles > len(show):
+            st.caption(f"Timeline shows the first {len(show)} of {n_vehicles} vehicles. The "
+                       f"schedule below and the download include all of them.")
 
-    # Start and stop times per vehicle, and the export a charge point system would take
+    # Schedule per vehicle and export for a charge point management system
     table = blocks.assign(window=blocks["start"].dt.strftime("%H:%M") + "–" +
                           blocks["end"].dt.strftime("%H:%M")) \
         .groupby(["vehicle_id", "model"]).agg(
@@ -542,27 +524,125 @@ with tab_night:
     table = windows.merge(table, on=["vehicle_id", "model"], how="left")
     table["plug_in"] = table["plug_in"].dt.strftime("%H:%M")
     table["leave"] = table["leave"].dt.strftime("%H:%M")
-    st.dataframe(table.rename(columns={
-        "vehicle_id": "Vehicle", "model": "Model", "plug_in": "Plugs in", "leave": "Leaves",
-        "charging_windows": "Charge during", "energy_kwh": "kWh", "cost_eur": "Cost (EUR)"}).round(2),
-        hide_index=True, width="stretch")
+    table["status"] = ["Short" if s > 0.5 else "Ready" for s in short]
 
-    export = blocks.assign(start=blocks["start"].dt.strftime("%Y-%m-%d %H:%M"),
-                           end=blocks["end"].dt.strftime("%Y-%m-%d %H:%M")).round(3)
-    st.download_button("Download this charging plan (CSV)", export.to_csv(index=False),
-                       file_name=f"charging_plan_{night}.csv", mime="text/csv")
-    st.caption("Times are German local time. Charging is planned in 15-minute slots; a block "
-               "can run below full power where a slot is only partly needed.")
+    st.markdown("##### Schedule by vehicle")
+    exp_l, exp_r = st.columns([1, 2], vertical_alignment="center")
+    with exp_l:
+        export = blocks.assign(start=blocks["start"].dt.strftime("%Y-%m-%d %H:%M"),
+                               end=blocks["end"].dt.strftime("%Y-%m-%d %H:%M")).round(3)
+        st.download_button("Download schedule (CSV)", export.to_csv(index=False),
+                           file_name=f"charging_schedule_{night}.csv", mime="text/csv",
+                           type="primary", width="stretch",
+                           help="One row per charging block: vehicle, start, end, average kW, "
+                                "kWh and cost, in German local time.")
+    with exp_r:
+        # Simple timer rule for chargers without smart control
+        night_mask = (plan["minutes"] >= 6 * 60) & (plan["minutes"] < 20 * 60)
+        roll = pd.Series(plan["total"][night_mask]).rolling(16).mean()
+        if roll.notna().any():
+            end_i = int(roll.idxmin())
+            t_from = plan["idx"][night_mask][end_i - 15]
+            st.caption(f"Chargers without smart control: set a timer for **{t_from:%H:%M} to "
+                       f"{t_from + pd.Timedelta(hours=4):%H:%M}**, the cheapest 4 hours of "
+                       f"this night.")
+    st.dataframe(
+        table[["vehicle_id", "model", "plug_in", "charging_windows", "leave", "energy_kwh",
+               "cost_eur", "status"]],
+        hide_index=True, width="stretch", height=min(420, 36 * (len(table) + 1)),
+        column_config={
+            "vehicle_id": st.column_config.TextColumn("Vehicle", width="small"),
+            "model": "Model", "plug_in": "Plugs in",
+            "charging_windows": st.column_config.TextColumn("Charge during", width="medium"),
+            "leave": "Leaves",
+            "energy_kwh": st.column_config.ProgressColumn(
+                "Energy", format="%.0f kWh", min_value=0,
+                max_value=float(max(table["energy_kwh"].max(), 1))),
+            "cost_eur": st.column_config.NumberColumn("Cost", format="%.2f EUR"),
+            "status": st.column_config.TextColumn("Status", width="small")})
 
-# ---------- when to charge ----------
+# ---------- savings report ----------
 
-with tab_when:
+with tab_report:
+    rep_l, rep_r = st.columns([3, 1.3], vertical_alignment="bottom")
+    with rep_r:
+        period = st.date_input("Period", (first_day, last_day), min_value=first_day,
+                               max_value=last_day)
+    with rep_l:
+        st.markdown('<div class="planhead"><div class="eyebrow">Savings report</div>'
+                    '<div class="title">What the plan saves compared with charging on '
+                    'arrival</div></div>', unsafe_allow_html=True)
+    if not isinstance(period, tuple) or len(period) != 2:
+        st.info("Pick a start and an end date.")
+        st.stop()
+    sc_period = replace(sc, start=str(period[0]), end=str(period[1]))
+    with st.spinner("Planning every night of the period..."):
+        res = run(sc_period, DB_KEY)
+    nights, profile = res["nights"], res["profile"]
+    if nights.empty:
+        st.warning("No complete nights in this period. Choose a longer period.")
+        st.stop()
+
+    cb, co = nights["cost_base"].sum(), nights["cost_opt"].sum()
+    saving, share = cb - co, (cb - co) / cb if cb else 0
+    energy = nights["energy_mwh"].sum()
+    n_nights = len(nights)
+    per_vehicle_year = saving / n_vehicles * 365 / n_nights
+    unmet = nights["unmet_kwh"].sum()
+    fee_saving = nights["fee_base"].sum() - nights["fee_opt"].sum()
+    annual_mwh = energy * 365 / n_nights
+
+    st.markdown('<div class="kpis">'
+                + card("Saving", f"{saving:,.0f} <span class='unit'>EUR</span>",
+                       f"{share:.0%} of {cb:,.0f} EUR")
+                + card("Per vehicle", f"{per_vehicle_year:,.0f} <span class='unit'>EUR/yr</span>",
+                       f"{n_nights} nights, scaled to a year")
+                + card("Average price paid", f"{co / energy:,.0f} <span class='unit'>EUR/MWh</span>",
+                       f"{cb / energy:,.0f} if charging on arrival")
+                + card("From grid fees", f"{fee_saving:,.0f} <span class='unit'>EUR</span>"
+                       if tariff is not None else "–",
+                       escape(fee_label) if tariff is not None else "choose a grid tariff")
+                + card("Energy", f"{energy:,.1f} <span class='unit'>MWh</span>",
+                       f"about {annual_mwh:,.0f} MWh a year")
+                + "</div>", unsafe_allow_html=True)
+    if unmet >= 1:
+        st.warning(f"Some vehicles cannot be fully charged ({unmet:,.0f} kWh short over the "
+                   f"period), so the optimised cost covers less energy and the saving is "
+                   f"overstated. Raise the depot load cap or charger power.")
+    if tariff is not None and annual_mwh > 100:
+        st.info(f"This fleet uses about {annual_mwh:,.0f} MWh a year. Sites above roughly "
+                f"100 MWh usually have power metering, and time-of-use grid fees under "
+                f"Module 3 then do not apply.")
+
+    m = nights.assign(month=pd.to_datetime(nights["night"]).dt.strftime("%b")) \
+              .groupby("month", sort=False)[["cost_base", "cost_opt"]].sum().reset_index()
+    m_long = m.rename(columns={"cost_base": "Charge on arrival", "cost_opt": "Optimised"}) \
+              .melt(id_vars="month", var_name="strategy", value_name="cost")
+    with st.container(border=True):
+        st.altair_chart(
+            alt.Chart(m_long).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+                x=alt.X("month:N", title=None, sort=list(m["month"]),
+                        axis=alt.Axis(labelAngle=0)),
+                xOffset=alt.XOffset("strategy:N", sort=["Charge on arrival", "Optimised"]),
+                y=alt.Y("cost:Q", title="EUR"),
+                color=alt.Color("strategy:N", title=None, scale=STRATEGY_COLOUR,
+                                legend=alt.Legend(orient="top")),
+                tooltip=[alt.Tooltip("month:N", title="Month"),
+                         alt.Tooltip("strategy:N", title="Strategy"),
+                         alt.Tooltip("cost:Q", format=",.0f", title="Cost (EUR)")],
+            ).properties(height=280, title="Electricity cost per month"),
+            width="stretch")
+    st.download_button("Download nightly results (CSV)", nights.to_csv(index=False),
+                       file_name="fleet_charging_results.csv", mime="text/csv")
+
+# ---------- price patterns ----------
+
+with tab_patterns:
     prof = profile.assign(time=clock(profile["minute"]),
                           month=pd.to_datetime(profile["night"]).dt.strftime("%Y-%m"))
     night_only = prof[(prof["minute"] >= 6 * 60) & (prof["minute"] < 20 * 60)]  # 18:00-08:00
     heat = night_only.groupby(["month", "time"])["price"].mean().reset_index()
 
-    # Cheapest continuous 4-hour block per month within 18:00-08:00
     rows = []
     for month, g in night_only.groupby("month"):
         avg = g.groupby("minute")["price"].mean()
@@ -573,28 +653,31 @@ with tab_when:
     best = pd.DataFrame(rows)
     common = best["from"].dt.strftime("%H:%M").mode().iat[0]
     common_to = (pd.Timestamp(f"2000-01-01 {common}") + pd.Timedelta(hours=4)).strftime("%H:%M")
-    st.markdown(f"##### Rule of thumb for this period: the cheapest 4 hours of the night most "
-                f"often start at **{common}** (until **{common_to}**).")
-    st.caption("Useful for chargers without smart control: set a timer to this window. "
-               "The optimised plan still does better because it follows each night's prices.")
+    st.markdown('<div class="planhead"><div class="eyebrow">Price patterns</div>'
+                f'<div class="title">The cheapest 4 hours of the night most often start at '
+                f'{common} (until {common_to})</div></div>', unsafe_allow_html=True)
+    st.caption("Based on the savings report period. A fixed timer captures part of the "
+               "saving; the plan does better because it follows each night's prices.")
 
     heat["slot"] = heat["time"].dt.strftime("%H:%M")
-    order = [clock(m).strftime("%H:%M") for m in range(6 * 60, 20 * 60, 15)]
+    order = [clock(m_).strftime("%H:%M") for m_ in range(6 * 60, 20 * 60, 15)]
     lo, hi = heat["price"].quantile([0.05, 0.95])
-    st.altair_chart(
-        alt.Chart(heat).mark_rect().encode(
-            x=alt.X("slot:O", title=None, sort=order,
-                    axis=alt.Axis(labelAngle=0, labelOverlap=False,
-                                  labelExpr="substring(datum.value, 3, 5) == '00' ? datum.value : ''")),
-            y=alt.Y("month:O", title=None, axis=alt.Axis(labelOverlap=False)),
-            color=alt.Color("price:Q", title="EUR/MWh",
-                            scale=alt.Scale(scheme="blues", reverse=True, domain=[lo, hi], clamp=True)),
-            tooltip=[alt.Tooltip("month:O", title="Month"), alt.Tooltip("slot:O", title="Time"),
-                     alt.Tooltip("price:Q", format=".1f", title="Average EUR/MWh")],
-        ).properties(height=max(200, 30 * heat["month"].nunique()),
-                     title="Average price" + (" incl. grid fee" if tariff else "")
-                           + " from 18:00 to 08:00, by month (darker = cheaper)"),
-        width="stretch")
+    with st.container(border=True):
+        st.altair_chart(
+            alt.Chart(heat).mark_rect().encode(
+                x=alt.X("slot:O", title=None, sort=order,
+                        axis=alt.Axis(labelAngle=0, labelOverlap=False,
+                                      labelExpr="substring(datum.value, 3, 5) == '00' ? datum.value : ''")),
+                y=alt.Y("month:O", title=None, axis=alt.Axis(labelOverlap=False)),
+                color=alt.Color("price:Q", title="EUR/MWh",
+                                scale=alt.Scale(scheme="blues", reverse=True, domain=[lo, hi],
+                                                clamp=True)),
+                tooltip=[alt.Tooltip("month:O", title="Month"), alt.Tooltip("slot:O", title="Time"),
+                         alt.Tooltip("price:Q", format=".1f", title="Average EUR/MWh")],
+            ).properties(height=max(200, 30 * heat["month"].nunique()),
+                         title="Average price" + (" incl. grid fee" if tariff else "")
+                               + ", 18:00 to 08:00, by month (darker = cheaper)"),
+            width="stretch")
 
     st.dataframe(best.assign(**{"Cheapest 4 hours": best["from"].dt.strftime("%H:%M") + "–" +
                                 best["to"].dt.strftime("%H:%M"),
@@ -607,36 +690,17 @@ with tab_when:
     avg["time"] = clock(avg["minute"])
     avg_long = avg.rename(columns={"base_kw": "Charge on arrival", "opt_kw": "Optimised"}) \
         .melt(id_vars=["minute", "time"], var_name="strategy", value_name="kw")
-    st.altair_chart(
-        alt.Chart(avg_long).mark_area(opacity=0.3, line={"strokeWidth": 2}).encode(
-            x=x_clock, y=alt.Y("kw:Q", title="kW", stack=None),
-            color=alt.Color("strategy:N", title=None, scale=STRATEGY_COLOUR,
-                            legend=alt.Legend(orient="top")),
-            tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
-                     alt.Tooltip("strategy:N", title="Strategy"),
-                     alt.Tooltip("kw:Q", format=",.1f", title="Average fleet load (kW)")],
-        ).properties(height=260, title="Average fleet load by time of day, whole period"),
-        width="stretch")
-
-# ---------- month by month ----------
-
-with tab_month:
-    m = nights.assign(month=pd.to_datetime(nights["night"]).dt.strftime("%Y-%m")) \
-              .groupby("month")[["cost_base", "cost_opt"]].sum()
-    m["saving"] = m["cost_base"] - m["cost_opt"]
-    m = m.reset_index()
-    st.altair_chart(
-        alt.Chart(m).mark_bar(color=OPTIMISED, cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
-            x=alt.X("month:O", title=None, axis=alt.Axis(labelAngle=0)),
-            y=alt.Y("saving:Q", title="Saving (EUR)"),
-            tooltip=[alt.Tooltip("month:O", title="Month"),
-                     alt.Tooltip("cost_base:Q", format=",.0f", title="On arrival (EUR)"),
-                     alt.Tooltip("cost_opt:Q", format=",.0f", title="Optimised (EUR)"),
-                     alt.Tooltip("saving:Q", format=",.0f", title="Saving (EUR)")],
-        ).properties(height=300, title="Saving per month"),
-        width="stretch")
-    st.download_button("Download nightly results (CSV)", nights.to_csv(index=False),
-                       file_name="fleet_charging_results.csv", mime="text/csv")
+    with st.container(border=True):
+        st.altair_chart(
+            alt.Chart(avg_long).mark_area(opacity=0.3, line={"strokeWidth": 2}).encode(
+                x=x_clock, y=alt.Y("kw:Q", title="kW", stack=None),
+                color=alt.Color("strategy:N", title=None, scale=STRATEGY_COLOUR,
+                                legend=alt.Legend(orient="top")),
+                tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
+                         alt.Tooltip("strategy:N", title="Strategy"),
+                         alt.Tooltip("kw:Q", format=",.1f", title="Average depot load (kW)")],
+            ).properties(height=240, title="Average depot load by time of day"),
+            width="stretch")
 
 # ---------- method ----------
 
