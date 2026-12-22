@@ -49,10 +49,47 @@ class Scenario:
     weekdays_only: bool = False
     start: str = "2026-01-01"
     end: str = "2026-12-31"
-    extra_eur_mwh: float = 0.0            # grid fees and taxes per MWh, same in both cases
+    extra_eur_mwh: float = 0.0            # other charges per MWh (taxes, levies), same in both cases
+    tariff: tuple | None = None           # time-variable grid fee, see grid_fee(); None = off
     efficiency: float = 0.92
     ready_margin_min: int = 0             # charging must finish this long before departure
     seed: int = 42
+
+
+def _minutes(window: str) -> tuple:
+    a, b = window.split("-")
+    to_min = lambda t: int(t[:2]) * 60 + int(t[3:])
+    return to_min(a), to_min(b)
+
+
+def make_tariff(ht_ct, st_ct, nt_ct, ht_windows, nt_windows, quarters) -> tuple:
+    """Hashable description of a §14a Module 3 grid fee.
+    Prices in ct/kWh (net), windows like "17:00-21:00 22:00-24:00", quarters like "1 4"."""
+    return (float(ht_ct), float(st_ct), float(nt_ct),
+            tuple(_minutes(w) for w in str(ht_windows).split()),
+            tuple(_minutes(w) for w in str(nt_windows).split()),
+            tuple(int(q) for q in str(quarters).split()))
+
+
+def _in_windows(mins, windows):
+    hit = np.zeros(len(mins), bool)
+    for a, b in windows:
+        hit |= (mins >= a) & (mins < b) if a < b else (mins >= a) | (mins < b)
+    return hit
+
+
+def grid_fee(idx: pd.DatetimeIndex, tariff: tuple | None) -> np.ndarray:
+    """Grid fee in EUR/MWh for each slot. Outside the active quarters the
+    standard rate applies all day."""
+    if tariff is None:
+        return np.zeros(len(idx))
+    ht, st, nt, ht_w, nt_w, quarters = tariff
+    mins = (idx.hour * 60 + idx.minute).to_numpy()
+    active = np.isin(idx.quarter.to_numpy(), quarters)
+    fee = np.full(len(idx), st)
+    fee[active & _in_windows(mins, ht_w)] = ht
+    fee[active & _in_windows(mins, nt_w)] = nt
+    return fee * 10   # ct/kWh to EUR/MWh
 
 
 def build_fleet(sc: Scenario) -> pd.DataFrame:
@@ -130,6 +167,8 @@ def plan_night(prices: pd.Series, sc: Scenario, d, fleet: pd.DataFrame | None = 
     price = prices.reindex(idx).to_numpy()
     if np.isnan(price).any():
         return None
+    fee = grid_fee(idx, sc.tariff)
+    total = price + fee     # what the depot pays per MWh, apart from flat charges
     T = len(idx)
     minutes = (idx - start).total_seconds().to_numpy() / 60
     rng = np.random.default_rng([sc.seed, pd.Timestamp(d).toordinal()])
@@ -149,11 +188,12 @@ def plan_night(prices: pd.Series, sc: Scenario, d, fleet: pd.DataFrame | None = 
 
     base = _fill_in_order(np.arange(T), cap, need)
     if sc.depot_limit_kw is None:
-        opt = _fill_in_order(np.argsort(price, kind="stable"), cap, need)
+        opt = _fill_in_order(np.argsort(total, kind="stable"), cap, need)
         unmet = np.zeros(V)
     else:
-        opt, unmet = _solve_limited(price, cap, need, sc.depot_limit_kw * SLOT_H)
-    return {"idx": idx, "minutes": minutes, "price": price, "arr": arr, "dep": dep,
+        opt, unmet = _solve_limited(total, cap, need, sc.depot_limit_kw * SLOT_H)
+    return {"idx": idx, "minutes": minutes, "price": price, "fee": fee, "total": total,
+            "arr": arr, "dep": dep,
             "ready": ready, "need": need, "short": need_grid - need + unmet,
             "base": base, "opt": opt, "fleet": fleet}
 
@@ -169,19 +209,21 @@ def simulate(prices: pd.Series, sc: Scenario, missing: set = frozenset()):
         r = plan_night(prices, sc, d, fleet)
         if r is None:
             continue
-        p = r["price"] + sc.extra_eur_mwh
+        p = r["total"] + sc.extra_eur_mwh
         base, opt = r["base"].sum(axis=0), r["opt"].sum(axis=0)
         per_night.append({
             "night": d,
             "energy_mwh": r["need"].sum() / 1000,
             "cost_base": (base * p).sum() / 1000,
             "cost_opt": (opt * p).sum() / 1000,
+            "fee_base": (base * r["fee"]).sum() / 1000,
+            "fee_opt": (opt * r["fee"]).sum() / 1000,
             "peak_base_kw": base.max() / SLOT_H,
             "peak_opt_kw": opt.max() / SLOT_H,
             "unmet_kwh": r["short"].sum(),
         })
         profile_rows.append(pd.DataFrame({
-            "minute": r["minutes"], "price": r["price"],
+            "minute": r["minutes"], "price": r["total"],
             "base_kw": base / SLOT_H, "opt_kw": opt / SLOT_H, "night": d,
         }))
 
@@ -193,7 +235,7 @@ def simulate(prices: pd.Series, sc: Scenario, missing: set = frozenset()):
 def charging_blocks(r: dict, which: str = "opt") -> pd.DataFrame:
     """Turn a night's schedule into contiguous charging blocks per vehicle:
     vehicle_id, start, end, average power (kW), energy (kWh), cost (EUR)."""
-    sched, idx, price, fleet = r[which], r["idx"], r["price"], r["fleet"]
+    sched, idx, price, fleet = r[which], r["idx"], r["total"], r["fleet"]
     rows = []
     for v, vid in enumerate(fleet["vehicle_id"]):
         on = sched[v] > 1e-6

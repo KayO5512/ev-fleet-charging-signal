@@ -25,12 +25,14 @@ import pandas as pd
 import streamlit as st
 
 from cache_prices import cache_prices
-from planner import MODELS, Scenario, charging_blocks, plan_night, simulate
+from planner import MODELS, Scenario, charging_blocks, make_tariff, plan_night, simulate
 
 st.set_page_config(page_title="Fleet Charging Planner", page_icon="⚡", layout="wide",
                    initial_sidebar_state="expanded")
 
 DB_PATH = "prices.db"
+GRID_FEES = pd.read_csv("grid_fees.csv", dtype=str).fillna("")
+BNETZA_14A = "https://www.bundesnetzagentur.de/DE/Vportal/Energie/SteuerbareVBE/Netzentgelt_table.html"
 TZ = "Europe/Berlin"
 
 NAVY = "#0b1f3a"
@@ -285,9 +287,46 @@ with st.sidebar:
     weekdays_only = st.toggle("Weekdays only", key="weekdays")
 
     st.markdown("## Costs")
-    extra = st.number_input("Grid fees and taxes (EUR/MWh)", 0, 400, 0, step=10,
-                            help="Added to every MWh in both strategies. It leaves the euro "
-                                 "saving unchanged and shows the saving as a share of the full bill.")
+    OFF, OWN = "Off (wholesale prices only)", "Enter your own rates"
+    fee_options = [OFF] + [f"{r.state} – {r.operator}" for r in GRID_FEES.itertuples()] + [OWN]
+    fee_choice = st.selectbox(
+        "Time-variable grid fee (§14a Module 3)", fee_options,
+        help="Some grid operators charge less for electricity drawn at night and more in the "
+             "evening peak. The list shows one major operator per state with its 2026 rates.")
+    tariff, fee_label = None, None
+    if fee_choice == OWN:
+        c1, c2, c3 = st.columns(3)
+        ht = c1.number_input("High", 0.0, 50.0, 13.94, 0.1, format="%.2f")
+        stn = c2.number_input("Standard", 0.0, 50.0, 7.46, 0.1, format="%.2f")
+        nt = c3.number_input("Low", 0.0, 50.0, 2.61, 0.1, format="%.2f")
+        ht_w = st.text_input("High-rate windows", "17:15-20:15")
+        nt_w = st.text_input("Low-rate windows", "22:15-06:30")
+        qs = st.multiselect("Quarters with time-variable rates", [1, 2, 3, 4], [1, 2, 3, 4])
+        st.caption("Net ct/kWh. Windows as hh:mm-hh:mm, several separated by spaces.")
+        try:
+            tariff = make_tariff(ht, stn, nt, ht_w, nt_w, " ".join(map(str, qs)) or "0")
+            fee_label = "your own rates"
+        except (ValueError, IndexError):
+            st.error("Could not read the time windows. Use the format 17:15-20:15.")
+    elif fee_choice != OFF:
+        row = GRID_FEES.iloc[fee_options.index(fee_choice) - 1]
+        tariff = make_tariff(row.ht_ct, row.st_ct, row.nt_ct, row.ht_windows, row.nt_windows,
+                             row.quarters)
+        fee_label = row.operator
+        q = row.quarters.split()
+        q_txt = "all year" if len(q) == 4 else "in quarters " + " and ".join(q) + " only"
+        st.caption(f"High {row.ht_ct} ct ({row.ht_windows.replace(' ', ', ')}), low {row.nt_ct} ct "
+                   f"({row.nt_windows.replace(' ', ', ')}), otherwise {row.st_ct} ct; "
+                   f"net, {q_txt}. [Price sheet]({row.source})"
+                   + (f" ({row.note})" if row.note else ""))
+    if tariff is not None:
+        st.caption(f"Applies to sites with a smart meter and no registering power metering "
+                   f"(roughly under 100 MWh a year). Check with your grid operator. "
+                   f"[Rules: Bundesnetzagentur]({BNETZA_14A})")
+    extra = st.number_input("Other charges per kWh (EUR/MWh)", 0, 400, 0, step=10,
+                            help="Taxes, levies and supplier margin. Added to every MWh in both "
+                                 "strategies, so it leaves the euro saving unchanged and shows the "
+                                 "saving as a share of a fuller bill.")
     period = st.date_input("Period", (first_day, last_day), min_value=first_day,
                            max_value=last_day)
 
@@ -298,7 +337,7 @@ if not isinstance(period, tuple) or len(period) != 2:
 sc = Scenario(n_vehicles=n_vehicles, mix=mix, charger_kw=charger_kw, daily_use_pct=daily_use,
               arrive_from=arrive[0], arrive_to=arrive[1], depart_from=depart[0],
               depart_to=depart[1], depot_limit_kw=depot_limit, weekdays_only=weekdays_only,
-              start=str(period[0]), end=str(period[1]), extra_eur_mwh=extra,
+              start=str(period[0]), end=str(period[1]), extra_eur_mwh=extra, tariff=tariff,
               ready_margin_min=margin)
 
 with st.spinner("Optimising every night of the period..."):
@@ -359,6 +398,15 @@ else:
     answer_txt = (f"Charging {fleet_txt} at the cheapest hours instead of on arrival would have "
                   f"cut the electricity bill by <b>{saving:,.0f} EUR ({share:.0%})</b>, about "
                   f"<b>{per_vehicle_year:,.0f} EUR per vehicle per year</b>.")
+    if tariff is not None:
+        fee_saving = nights["fee_base"].sum() - nights["fee_opt"].sum()
+        answer_txt += (f" Of this, <b>{fee_saving:,.0f} EUR</b> comes from lower grid fees "
+                       f"({escape(fee_label)}).")
+        annual_mwh = energy * 365 / n_nights
+        if annual_mwh > 100:
+            answer_txt += (f"<span style='display:block;margin-top:10px;font-size:14px;font-weight:400;line-height:1.4;opacity:0.85'>Note: this fleet uses "
+                           f"about {annual_mwh:,.0f} MWh a year. Above roughly 100 MWh a site "
+                           f"usually has power metering, and Module 3 then does not apply.</span>")
 
 st.markdown(f"""
 <div class="answer">
@@ -458,7 +506,7 @@ with tab_night:
         st.caption(f"Showing the first 60 of {n_vehicles} vehicles. The download has all of them.")
 
     # Price and fleet load for the same night
-    load = pd.DataFrame({"time": plan["idx"].tz_localize(None), "price": plan["price"],
+    load = pd.DataFrame({"time": plan["idx"].tz_localize(None), "price": plan["total"],
                          "Charge on arrival": plan["base"].sum(axis=0) / 0.25,
                          "Optimised": plan["opt"].sum(axis=0) / 0.25})
     load_long = load.melt(id_vars=["time", "price"], var_name="strategy", value_name="kw")
@@ -467,7 +515,7 @@ with tab_night:
         y=alt.Y("price:Q", title="EUR/MWh"),
         tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
                  alt.Tooltip("price:Q", format=".1f", title="Price")],
-    ).properties(height=150, title="Day-ahead price")
+    ).properties(height=150, title="Day-ahead price" + (" plus grid fee" if tariff else ""))
     l1 = alt.Chart(load_long).mark_area(interpolate="step-after", opacity=0.3,
                                         line={"strokeWidth": 2}).encode(
         x=alt.X("time:T", title=None, axis=alt.Axis(format="%H:%M", labelOverlap="greedy")),
@@ -544,7 +592,8 @@ with tab_when:
             tooltip=[alt.Tooltip("month:O", title="Month"), alt.Tooltip("slot:O", title="Time"),
                      alt.Tooltip("price:Q", format=".1f", title="Average EUR/MWh")],
         ).properties(height=max(200, 30 * heat["month"].nunique()),
-                     title="Average price from 18:00 to 08:00, by month (darker = cheaper)"),
+                     title="Average price" + (" incl. grid fee" if tariff else "")
+                           + " from 18:00 to 08:00, by month (darker = cheaper)"),
         width="stretch")
 
     st.dataframe(best.assign(**{"Cheapest 4 hours": best["from"].dt.strftime("%H:%M") + "–" +
@@ -609,8 +658,13 @@ with tab_method:
             "around 13:00, before the vehicles return, so every price in the charging window is "
             "known when the plan is made.\n\n"
             "#### Assumptions\n"
-            "- Wholesale day-ahead prices (DE-LU, SDAC). Grid fees and taxes can be added in the "
-            "panel; they change the percentage, not the euro saving.\n"
+            "- Wholesale day-ahead prices (DE-LU, SDAC). Taxes, levies and margin can be added "
+            "as a flat charge; it changes the percentage, not the euro saving.\n"
+            "- Optional time-variable grid fee under §14a EnWG Module 3, with one major grid "
+            "operator per state (2026 price sheets, net, linked in the panel). Operators apply "
+            "the time windows all year or only in some quarters; outside them the standard rate "
+            "applies. Module 3 needs a smart meter and no registering power metering, so it "
+            "mainly fits small sites; check eligibility with the grid operator.\n"
             "- Return and departure times are drawn at random within the chosen windows; daily "
             "energy use varies by ±20% around the chosen share.\n"
             "- Constant charging power, 92% charging efficiency, target charge 90%.\n"

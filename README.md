@@ -2,7 +2,7 @@
 
 **What does price-aware overnight charging save an electric fleet?**
 
-This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in SQLite, plans cost-minimal overnight charging for an electric fleet with Pyomo and HiGHS, and compares it with charging on arrival. The interactive planner lets you set your own fleet size, vehicle mix, charger power, schedules, grid connection limit and grid fees, and recalculates the savings for every night of the year.
+This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in SQLite, plans cost-minimal overnight charging for an electric fleet with Pyomo and HiGHS, and compares it with charging on arrival. The interactive planner lets you set your own fleet size, vehicle mix, charger power, schedules, grid connection limit and time-variable grid fees for each German state, and recalculates the savings for every night of the year.
 
 ![Dashboard](docs/dashboard.gif)
 
@@ -35,7 +35,7 @@ fleet.py ──► sessions.csv ────────────────
 | 2 | `fleet.py` | Builds one overnight charging session per van per night and saves `sessions.csv`. |
 | 3 | `baseline.py` | Charges every van at full power from plug-in. This is the reference. |
 | 4 | `optimise.py` | Linear programme: minimise cost subject to each van's energy need, charger power and plug-in window. Optional depot connection limit. |
-| 5 | `planner.py` | Fast scenario engine for the dashboard: exact cheapest-slot filling without a grid limit, one HiGHS linear programme per night with a limit. |
+| 5 | `planner.py` + `grid_fees.csv` | Fast scenario engine for the dashboard: exact cheapest-slot filling without a grid limit, one HiGHS linear programme per night with a limit. |
 | 6 | `dashboard.py` | The interactive Fleet Charging Planner (Streamlit). |
 
 **The model.** For every session *s* and 15-minute slot *t* in its plug-in window, choose the energy drawn *x(s,t)*:
@@ -88,7 +88,8 @@ The price data comes from the **ENTSO-E Transparency Platform** ([transparency.e
 
 ## Assumptions and limitations
 
-- **Wholesale only.** Grid fees, taxes and supplier margin are left out. They apply per kWh in both cases, so the saving in euros holds but the percentage on a full bill is smaller.
+- **Wholesale by default.** Taxes, levies and supplier margin can be added as a flat charge per MWh. They apply in both cases, so the saving in euros holds but the percentage on a full bill is smaller.
+- **Time-variable grid fees (optional).** Under §14a EnWG Module 3, grid operators charge less at night and more in the evening peak. `grid_fees.csv` holds the 2026 rates and time windows of one major grid operator per state (plus Flensburg), net, each with a link to its price sheet. Module 3 needs a smart meter and no registering power metering, so it mainly fits small sites (roughly under 100 MWh a year); see the [Bundesnetzagentur](https://www.bundesnetzagentur.de/DE/Vportal/Energie/SteuerbareVBE/Netzentgelt_table.html). For a 5-van fleet it raises the yearly saving from about 940 EUR per van (wholesale only) to between about 1,230 EUR (WEMAG Netz) and 2,900 EUR (Westnetz), depending on the operator.
 - **Simulated schedule.** Arrival times and states of charge are random draws, not measured data.
 - **Price-taker.** The fleet is too small to move the market.
 - **Simplified charging.** Constant power up to full, 92% charging efficiency.
