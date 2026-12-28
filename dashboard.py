@@ -123,7 +123,16 @@ QUICK_DAYS = 7                 # first start: fetch only this many recent days, 
 
 
 def db_age_hours():
+    """Hours since prices.db was last refreshed; None if it is missing or still empty
+    (an empty file can exist while another visitor's first download is running)."""
     if not os.path.exists(DB_PATH):
+        return None
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            n = conn.execute("SELECT COUNT(*) FROM day_ahead_prices").fetchone()[0]
+    except sqlite3.Error:
+        n = 0
+    if n == 0:
         return None
     return (time.time() - os.path.getmtime(DB_PATH)) / 3600
 
@@ -189,8 +198,9 @@ def ensure_prices():
                 with st.spinner("Fetching the latest day-ahead prices from ENTSO-E..."):
                     start = (pd.Timestamp.now(tz=TZ) - pd.Timedelta(days=QUICK_DAYS)).date()
                     cache_prices(start_date=str(start))
-                if db_info()[0] == 0:
-                    os.remove(DB_PATH)
+                if db_age_hours() is None:
+                    if os.path.exists(DB_PATH):
+                        os.remove(DB_PATH)
                     st.error("Could not download prices from ENTSO-E. Check the token, or "
                              "try again in a few minutes if the platform is down.")
                     st.stop()
@@ -209,6 +219,8 @@ def load_prices(db_key):
     with sqlite3.connect(DB_PATH) as conn:
         df = pd.read_sql("SELECT timestamp_utc, price_eur_mwh FROM day_ahead_prices", conn)
         missing = pd.read_sql("SELECT day FROM missing_days", conn)["day"]
+    if df.empty:
+        return None, frozenset()
     s = pd.Series(df["price_eur_mwh"].values,
                   index=pd.to_datetime(df["timestamp_utc"], utc=True)).sort_index()
     grid = pd.date_range(s.index[0], s.index[-1], freq="15min")
@@ -225,6 +237,10 @@ def run(sc: Scenario, db_key):
 ensure_prices()
 DB_KEY = db_info()
 prices, missing = load_prices(DB_KEY)
+if prices is None:
+    st.info("Fetching the latest prices from ENTSO-E. This page reloads in a few seconds.")
+    time.sleep(5)
+    st.rerun()
 first_day, last_day = prices.index.min().date(), prices.index.max().date()
 
 # ---------- control panel ----------
