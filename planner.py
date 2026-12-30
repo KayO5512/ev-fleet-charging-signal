@@ -91,9 +91,14 @@ def _in_windows(mins, windows):
 
 def grid_fee(idx: pd.DatetimeIndex, tariff: tuple | None) -> np.ndarray:
     """Grid fee in EUR/MWh for each slot. Outside the active quarters the
-    standard rate applies all day."""
+    standard rate applies all day. A tariff can also be a tuple of (year, tariff)
+    pairs in year order; years outside the list use the nearest year."""
     if tariff is None:
         return np.zeros(len(idx))
+    if isinstance(tariff[0], tuple):      # ((year, tariff), ...): rates that change every year
+        first, last = tariff[0][0], tariff[-1][0]
+        years = np.clip(idx.year.to_numpy(), first, last)
+        return np.select([years == y for y, _ in tariff], [grid_fee(idx, t) for _, t in tariff])
     ht, st, nt, ht_w, nt_w, quarters = tariff
     mins = (idx.hour * 60 + idx.minute).to_numpy()
     active = np.isin(idx.quarter.to_numpy(), quarters)

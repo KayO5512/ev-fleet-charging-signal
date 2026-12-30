@@ -33,7 +33,8 @@ st.set_page_config(page_title="Fleet Charging Planner", page_icon="⚡", layout=
                    initial_sidebar_state="expanded")
 
 DB_PATH = "prices.db"
-GRID_FEES = pd.read_csv("grid_fees.csv", dtype=str).fillna("")
+GRID_FEES = pd.read_csv("grid_fees.csv", dtype=str).fillna("")      # one row per operator and year
+FEE_OPERATORS = list(GRID_FEES.drop_duplicates("operator").itertuples())
 BNETZA_14A = "https://www.bundesnetzagentur.de/DE/Vportal/Energie/SteuerbareVBE/Netzentgelt_table.html"
 TZ = "Europe/Berlin"
 
@@ -310,12 +311,12 @@ with st.sidebar:
     weekdays_only = st.toggle("Weekdays only", key="weekdays")
 
     st.markdown("## Tariff")
-    fee_options = [FLAT] + [f"{r.state} · {r.operator}" for r in GRID_FEES.itertuples()] + [OWN]
+    fee_options = [FLAT] + [f"{r.state} · {r.operator}" for r in FEE_OPERATORS] + [OWN]
     fee_choice = st.selectbox(
         "Grid tariff", fee_options,
         help="Many grid operators now charge less for power drawn at night and more in the "
              "evening peak (§14a EnWG, Module 3). The list has one major operator per state "
-             "with its 2026 rates.")
+             "and uses the rates of the year each night falls in.")
     tariff, fee_label = None, None
     if fee_choice == OWN:
         c1, c2, c3 = st.columns(3)
@@ -332,13 +333,18 @@ with st.sidebar:
         except (ValueError, IndexError):
             st.error("Could not read the hours. Use the format 17:15-20:15.")
     elif fee_choice != FLAT:
-        row = GRID_FEES.iloc[fee_options.index(fee_choice) - 1]
-        tariff = make_tariff(row.ht_ct, row.st_ct, row.nt_ct, row.ht_windows, row.nt_windows,
-                             row.quarters)
+        operator = FEE_OPERATORS[fee_options.index(fee_choice) - 1].operator
+        rates = GRID_FEES[GRID_FEES["operator"] == operator].sort_values("year")
+        tariff = tuple((int(r.year), make_tariff(r.ht_ct, r.st_ct, r.nt_ct, r.ht_windows,
+                                                 r.nt_windows, r.quarters))
+                       for r in rates.itertuples())
+        # Show the rates that apply on the latest night
+        shown = rates[rates["year"].astype(int) <= last_day.year]
+        row = (shown if len(shown) else rates).iloc[-1 if len(shown) else 0]
         fee_label = row.operator
         q = row.quarters.split()
         q_txt = "all year" if len(q) == 4 else "Q" + " and Q".join(q) + " only"
-        st.caption(f"Peak {row.ht_ct} ct ({row.ht_windows.replace(' ', ', ')}) · off-peak "
+        st.caption(f"{row.year}: peak {row.ht_ct} ct ({row.ht_windows.replace(' ', ', ')}) · off-peak "
                    f"{row.nt_ct} ct ({row.nt_windows.replace(' ', ', ')}) · otherwise "
                    f"{row.st_ct} ct · net, {q_txt} · [price sheet]({row.source})"
                    + (f" ({row.note})" if row.note else ""))
@@ -436,6 +442,15 @@ def card(label, value, note="", tone=""):
             f'<div class="value">{value}</div><div class="note">{note}</div></div>')
 
 
+def cost_card(label, cost, gain, compared_with):
+    """Cost of the night. Below zero the fleet earned money, so it is shown as income."""
+    income = round(cost) < 0
+    return card("Net income" if income else label,
+                f"{abs(cost):,.0f} <span class='unit'>EUR</span>",
+                f"<span class='good'>{gain:,.0f} EUR {'better' if income else 'less'}</span> "
+                f"than {compared_with}")
+
+
 # ---------- charging plan ----------
 
 with tab_plan:
@@ -492,9 +507,8 @@ with tab_plan:
                    ready_txt, "warn" if n_short else "")
             + card("Sold back", f"{sold_kwh:,.0f} <span class='unit'>kWh</span>",
                    f"{v['charge'].sum():,.0f} kWh charged")
-            + card("Net cost", f"{cost_opt:,.0f} <span class='unit'>EUR</span>",
-                   f"<span class='good'>{extra_gain:,.0f} EUR less</span> than smart charging, "
-                   f"after {v['wear_eur'].sum():,.0f} EUR battery wear")
+            + cost_card("Net cost", cost_opt, extra_gain, "smart charging, "
+                        f"after {v['wear_eur'].sum():,.0f} EUR battery wear")
             + card("Peak load", f"{max(peak_kw, 0):,.0f} <span class='unit'>kW</span>",
                    f"up to {max(-opt_load.min() / 0.25, 0):,.0f} kW fed back")
             + "</div>", unsafe_allow_html=True)
@@ -506,9 +520,7 @@ with tab_plan:
                        ready_txt, "warn" if n_short else "")
                 + card("Energy", f"{energy_kwh:,.0f} <span class='unit'>kWh</span>",
                        f"{n_vehicles} vehicles")
-                + card("Cost", f"{cost_opt:,.0f} <span class='unit'>EUR</span>",
-                       f"<span class='good'>{cost_base - cost_opt:,.0f} EUR less</span> than "
-                       f"charging on arrival")
+                + cost_card("Cost", cost_opt, cost_base - cost_opt, "charging on arrival")
                 + card("Peak load", f"{peak_kw:,.0f} <span class='unit'>kW</span>",
                        f"cap {depot_limit:,.0f} kW" if depot_limit else
                        f"{base_load.max() / 0.25:,.0f} kW if charging on arrival")
@@ -685,8 +697,8 @@ with tab_plan:
                 max_value=float(max(table["energy_kwh"].max(), 1))),
             "cost_eur": st.column_config.NumberColumn(
                 "Net cost" if v2g_on else "Cost", format="%.2f EUR",
-                help="Charging cost, minus income from selling, plus battery wear"
-                if v2g_on else None),
+                help=("Charging cost, minus income from selling, plus battery wear. "
+                      if v2g_on else "") + "A minus sign means the vehicle earned money."),
             "status": st.column_config.TextColumn("Status", width="small")})
 
 # ---------- savings report ----------
@@ -893,7 +905,8 @@ with tab_method:
             "- Wholesale day-ahead prices (DE-LU, SDAC). Taxes, levies and margin can be added "
             "as a flat charge; it changes the percentage, not the euro saving.\n"
             "- Optional time-variable grid fee under §14a EnWG Module 3, with one major grid "
-            "operator per state (2026 price sheets, net, linked in the panel). Operators apply "
+            "operator per state (net, price sheets linked in the panel). Nights use the rates of "
+            "their own year. Operators apply "
             "the time windows all year or only in some quarters; outside them the standard rate "
             "applies. Module 3 needs a smart meter and no registering power metering, so it "
             "mainly fits small sites; check eligibility with the grid operator.\n"
