@@ -6,7 +6,7 @@ This tool pulls German day-ahead electricity prices from ENTSO-E, caches them in
 
 ![Dashboard](docs/dashboard.gif)
 
-**Live demo:** [open the dashboard](https://ev-fleet-charging-signal-6k375q62ylyvcegbrnqmig.streamlit.app)
+**Live demo:** [open the dashboard](https://ev-fleet-charging-signal-6k375q62ylvycegbrnqmig.streamlit.app)
 
 ## Reference results: 5 vans, 1 January to 20 December 2026
 
