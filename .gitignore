@@ -12,3 +12,4 @@ __pycache__/
 prices.db
 baseline_schedule.csv
 optimised_schedule.csv
+v2g_schedule.csv

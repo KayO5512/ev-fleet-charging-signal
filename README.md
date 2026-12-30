@@ -21,6 +21,20 @@ Charging on arrival lands right on the evening price peak, so the fleet pays 30%
 
 **Flexibility is what pays.** Vans that need only a small share of their plug-in window to fill up save the most. The Mercedes eSprinters (113 kWh on 11 kW) need most of the night just to charge, so they save least.
 
+## Vehicle-to-grid (V2G): what does selling back add?
+
+`v2g.py` also lets the vans sell power back on the day-ahead market, and tracks each battery's level. All three cases leave every van with the same charge at departure.
+
+| 5 vans, 1 January to 20 December 2026 | Net cost |
+|---|---|
+| Charge on arrival | 16,961 EUR |
+| Smart charging | 12,312 EUR |
+| V2G, after losses and battery wear | 11,663 EUR |
+
+V2G adds **about 130 EUR per van** on top of smart charging, or about 88 EUR if battery wear costs twice the estimate. Smart charging does most of the work. This is a what-if simulation: it assumes V2G-capable vans, chargers and contracts, and that fees and taxes on power sold back are refunded.
+
+`battery_wear.py` estimates the wear: about 4 ct per kWh sold for NMC cells and 1 ct for LFP. It uses ageing models published by NREL ([BLAST-Lite](https://github.com/NatLabRockies/BLAST-Lite)) for similar large cells, not tests on these vans' batteries. The dashboard has the same V2G option as a switch, off by default.
+
 ## How it works
 
 ```
@@ -36,7 +50,8 @@ fleet.py ──► sessions.csv ────────────────
 | 3 | `baseline.py` | Charges every van at full power from plug-in. This is the reference. |
 | 4 | `optimise.py` | Linear programme: minimise cost subject to each van's energy need, charger power and plug-in window. Optional depot connection limit. |
 | 5 | `planner.py` + `grid_fees.csv` | Fast scenario engine for the dashboard: exact cheapest-slot filling without a grid limit, one HiGHS linear programme per night with a limit. |
-| 6 | `dashboard.py` | The interactive Fleet Charging Planner (Streamlit). |
+| 6 | `v2g.py` + `battery_wear.py` | V2G signal (charge, wait or sell) with Pyomo and HiGHS, and the battery wear cost behind it. |
+| 7 | `dashboard.py` | The interactive Fleet Charging Planner (Streamlit). |
 
 **The model.** For every session *s* and 15-minute slot *t* in its plug-in window, choose the energy drawn *x(s,t)*:
 
@@ -80,6 +95,8 @@ python cache_prices.py
 python fleet.py
 python baseline.py
 python optimise.py
+python v2g.py
+python battery_wear.py
 ```
 
 ## Price data and licence
@@ -104,7 +121,7 @@ The price data comes from the **ENTSO-E Transparency Platform** ([transparency.e
 
 ## What's next
 
-This is groundwork for my master's thesis on vehicle-to-grid (V2G) for logistics fleets at Europa-Universität Flensburg. Next steps: bidirectional charging, measured fleet data, and the question of how small fleets can be aggregated to make flexibility commercially viable.
+This is groundwork for my master's thesis on vehicle-to-grid (V2G) for logistics fleets at Europa-Universität Flensburg. Next steps: balancing markets such as FCR, a more detailed battery wear model, measured fleet data, and the question of how small fleets can be aggregated to make flexibility commercially viable.
 
 ## Author
 
