@@ -26,8 +26,8 @@ import pandas as pd
 import streamlit as st
 
 from cache_prices import cache_prices
-from planner import (MODELS, Scenario, _nights, charging_blocks, make_tariff, plan_night,
-                     simulate)
+from planner import (MODELS, WEAR_EUR_KWH, Scenario, _nights, charging_blocks, make_tariff,
+                     plan_night, simulate, v2g_blocks)
 
 st.set_page_config(page_title="Fleet Charging Planner", page_icon="⚡", layout="wide",
                    initial_sidebar_state="expanded")
@@ -40,6 +40,7 @@ TZ = "Europe/Berlin"
 NAVY = "#0b1f3a"
 OPTIMISED = "#257de0"   # categorical slot 1
 BASELINE = "#f47230"    # categorical slot 2
+V2G = "#00b894"         # categorical slot 3
 NEUTRAL = "#8c8c8c"
 
 # ---------- look and feel ----------
@@ -118,6 +119,7 @@ def api_key_available():
     return bool(key or os.getenv("ENTSOE_API_KEY") or os.path.exists(".env"))
 
 
+BIG_FLEET = 40                 # above this, the yearly V2G figures are calculated on request
 HISTORY_START = "2026-01-01"   # the savings tabs replay every night from this date
 QUICK_DAYS = 7                 # first start: fetch only this many recent days, then the rest
 
@@ -347,12 +349,33 @@ with st.sidebar:
                             help="Taxes, levies and supplier margin. Charged on every MWh either "
                                  "way, so they change the bill but not the saving.")
 
+    st.markdown("## Vehicle-to-grid (V2G)")
+    v2g_on = st.toggle("Sell power back to the grid", value=False, key="v2g",
+                       help="Vehicles charge when power is cheap and sell some back when it is "
+                            "expensive. They still leave with the same charge.")
+    min_soc, wear_factor, refund = 20, 1.0, True
+    if v2g_on:
+        min_soc = st.slider("Never sell below (% charge)", 10, 60, 20, step=5,
+                            help="Vehicles that return below this level only charge that night.")
+        wear_factor = st.select_slider(
+            "Battery wear cost", [0.0, 0.5, 1.0, 1.5, 2.0], 1.0,
+            format_func=lambda f: {0.0: "none", 1.0: "estimate"}.get(f, f"{f:g} x estimate"),
+            help="Our estimate per kWh sold: "
+                 + ", ".join(f"{m} {c * 100:.0f} ct" for m, c in WEAR_EUR_KWH.items())
+                 + ". See Method and data.")
+        refund = st.toggle("Fees refunded on power sold", value=True,
+                           help="Power stored and sold back does not carry grid fees and taxes "
+                                "twice. Turn this off to see the result without a refund. It "
+                                "matters only if you set a grid tariff or other charges.")
+        st.caption("What-if simulation: needs vehicles, chargers and a contract that support V2G.")
+
 # The scenario without a period: used for single nights. The savings report sets the period.
 sc = Scenario(n_vehicles=n_vehicles, mix=mix, charger_kw=charger_kw, daily_use_pct=daily_use,
               arrive_from=arrive[0], arrive_to=arrive[1], depart_from=depart[0],
               depart_to=depart[1], depot_limit_kw=depot_limit, weekdays_only=weekdays_only,
               start=str(first_day), end=str(last_day), extra_eur_mwh=extra, tariff=tariff,
-              ready_margin_min=margin)
+              ready_margin_min=margin, v2g=v2g_on, min_soc_pct=min_soc, wear_factor=wear_factor,
+              refund_fees=refund)
 available = _nights(prices, replace(sc, weekdays_only=False), set(missing))
 if not available:
     st.warning("Not enough price data yet for a full night. Try again in a minute.")
@@ -404,6 +427,8 @@ def clock(minutes):
 x_clock = alt.X("time:T", title=None,
                 axis=alt.Axis(format="%H:%M", grid=False, labelOverlap="greedy"))
 STRATEGY_COLOUR = alt.Scale(domain=["Optimised", "Charge on arrival"], range=[OPTIMISED, BASELINE])
+THREE_CASES = ["Charge on arrival", "Smart charging", "V2G"]
+THREE_COLOURS = alt.Scale(domain=THREE_CASES, range=[BASELINE, OPTIMISED, V2G])
 
 
 def card(label, value, note="", tone=""):
@@ -432,21 +457,49 @@ with tab_plan:
                    f"complete prices.")
 
     plan = plan_night(prices, sc, night)
-    blocks = charging_blocks(plan, "opt")
     p_all = plan["total"] + extra
     opt_load, base_load = plan["opt"].sum(axis=0), plan["base"].sum(axis=0)
     cost_opt = (opt_load * p_all).sum() / 1000
+    sells = pd.DataFrame()
+    if v2g_on:
+        v = plan["v2g"]
+        all_blocks = v2g_blocks(plan)
+        blocks = all_blocks[all_blocks["action"] == "CHARGE"].drop(columns="action")
+        sells = all_blocks[all_blocks["action"] == "SELL"].drop(columns="action")
+        cost_smart, cost_opt = cost_opt, v["net_eur"].sum()
+        opt_load = v["charge"].sum(axis=0) - v["sold"].sum(axis=0)
+    else:
+        blocks = charging_blocks(plan, "opt")
     cost_base = (base_load * p_all).sum() / 1000
     energy_kwh = opt_load.sum()
     peak_kw = opt_load.max() / 0.25
-    short = plan["short"]
+    short = v["short"] if v2g_on else plan["short"]
     n_short = int((short > 0.5).sum())
     first_start = blocks["start"].min() if len(blocks) else None
     last_end = blocks["end"].max() if len(blocks) else None
 
     ready_txt = (f"all {n_vehicles} vehicles reach their charge" if n_short == 0
                  else f"{n_short} of {n_vehicles} vehicles short, {short.sum():,.0f} kWh missing")
-    st.markdown('<div class="kpis">'
+    if v2g_on:
+        sold_kwh, extra_gain = v["sold"].sum(), cost_smart - cost_opt
+        sell_txt = f"{sells['start'].min():%H:%M}" if len(sells) else "–"
+        st.markdown(
+            '<div class="kpis">'
+            + card("Selling starts", sell_txt,
+                   f"{sells['vehicle_id'].nunique()} of {n_vehicles} vehicles sell" if len(sells)
+                   else "prices do not cover losses and wear")
+            + card("Charging done", f"{last_end:%H:%M}" if last_end is not None else "–",
+                   ready_txt, "warn" if n_short else "")
+            + card("Sold back", f"{sold_kwh:,.0f} <span class='unit'>kWh</span>",
+                   f"{v['charge'].sum():,.0f} kWh charged")
+            + card("Net cost", f"{cost_opt:,.0f} <span class='unit'>EUR</span>",
+                   f"<span class='good'>{extra_gain:,.0f} EUR less</span> than smart charging, "
+                   f"after {v['wear_eur'].sum():,.0f} EUR battery wear")
+            + card("Peak load", f"{max(peak_kw, 0):,.0f} <span class='unit'>kW</span>",
+                   f"up to {max(-opt_load.min() / 0.25, 0):,.0f} kW fed back")
+            + "</div>", unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="kpis">'
                 + card("Charging starts", f"{first_start:%H:%M}" if first_start is not None else "–",
                        "first vehicle")
                 + card("Charging done", f"{last_end:%H:%M}" if last_end is not None else "–",
@@ -464,7 +517,8 @@ with tab_plan:
         st.warning(f"{n_short} vehicles cannot be fully charged before they leave. Raise the "
                    f"depot load cap or charger power, or allow more time at the depot.")
 
-    # Timeline: price on top, one row per vehicle below (grey = plugged in, blue = charging)
+    # Timeline: price on top, one row per vehicle below (grey = plugged in, blue = charging,
+    # green = selling)
     fl = plan["fleet"]
     t0 = plan["idx"][0]
     windows = pd.DataFrame({
@@ -474,7 +528,9 @@ with tab_plan:
     })
     show = list(fl["vehicle_id"][:40])
     w = windows[windows["vehicle_id"].isin(show)].copy()
-    bl = blocks[blocks["vehicle_id"].isin(show)].copy()
+    bl = blocks[blocks["vehicle_id"].isin(show)].assign(action="Charge")
+    if len(sells):
+        bl = pd.concat([bl, sells[sells["vehicle_id"].isin(show)].assign(action="Sell")])
     for df, cols in ((w, ["plug_in", "leave"]), (bl, ["start", "end"])):
         for c in cols:
             df[c] = df[c].dt.tz_localize(None)
@@ -503,23 +559,26 @@ with tab_plan:
         tooltip=[alt.Tooltip("vehicle_id:N", title="Vehicle"), alt.Tooltip("model:N", title="Model"),
                  alt.Tooltip("plug_in:T", format="%H:%M", title="Plugs in"),
                  alt.Tooltip("leave:T", format="%H:%M", title="Leaves")])
-    charging = alt.Chart(bl).mark_bar(color=OPTIMISED, height=11, cornerRadius=3).encode(
-        x=alt.X("start:T", scale=dom), x2="end:T", y=y,
+    action_colour = alt.Color("action:N", legend=None, scale=alt.Scale(
+        domain=["Charge", "Sell"], range=[OPTIMISED, V2G]))
+    charging = alt.Chart(bl).mark_bar(height=11, cornerRadius=3).encode(
+        x=alt.X("start:T", scale=dom), x2="end:T", y=y, color=action_colour,
         tooltip=[alt.Tooltip("vehicle_id:N", title="Vehicle"),
-                 alt.Tooltip("start:T", format="%H:%M", title="Charge from"),
+                 alt.Tooltip("action:N", title="Signal"),
+                 alt.Tooltip("start:T", format="%H:%M", title="From"),
                  alt.Tooltip("end:T", format="%H:%M", title="to"),
                  alt.Tooltip("power_kw:Q", format=".1f", title="Average kW"),
                  alt.Tooltip("energy_kwh:Q", format=".1f", title="kWh")])
     gantt = (plugged + charging).properties(
         height=max(120, 17 * len(show)),
-        title="Vehicles (grey: plugged in, blue: charging)")
+        title="Vehicles (grey: plugged in, blue: charging" + (", green: selling)" if v2g_on else ")"))
     load_chart = alt.Chart(price_df).mark_area(interpolate="step-after", color=OPTIMISED,
                                                opacity=0.25, line={"strokeWidth": 2}).encode(
         x=alt.X("time:T", title=None, scale=dom, axis=x_axis),
         y=alt.Y("load:Q", title=None, axis=alt.Axis(**y_ax)),
         tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
                  alt.Tooltip("load:Q", format=",.0f", title="Depot load (kW)")],
-    ).properties(height=170, title="Depot load (kW)")
+    ).properties(height=170, title="Depot load (kW" + (", below zero: feeding back)" if v2g_on else ")"))
     if depot_limit is not None:
         load_chart = load_chart + alt.Chart(pd.DataFrame({"load": [depot_limit]})).mark_rule(
             color="#191919", strokeDash=[6, 4]).encode(y="load:Q")
@@ -531,6 +590,43 @@ with tab_plan:
             st.caption(f"Timeline shows the first {len(show)} of {n_vehicles} vehicles. The "
                        f"schedule below and the download include all of them.")
 
+    if v2g_on:
+        with st.container(border=True):
+            c_l, c_r = st.columns([3, 1.3], vertical_alignment="center")
+            sellers = (list(sells.groupby("vehicle_id")["energy_kwh"].sum()
+                            .sort_values(ascending=False).index) if len(sells) else [])
+            order_v = sellers + [i for i in fl["vehicle_id"] if i not in sellers]
+            pick = c_r.selectbox("Vehicle", order_v, key="soc_vehicle")
+            c_l.markdown(f"**Battery level (%), {pick}** · {fl.set_index('vehicle_id').at[pick, 'model']}")
+            i_v = int(fl.index[fl["vehicle_id"] == pick][0])
+            use_slots = (plan["minutes"] >= plan["arr"][i_v]) & (plan["minutes"] < plan["ready"][i_v])
+            t_soc = plan["idx"][use_slots].tz_localize(None) + pd.Timedelta(minutes=15)
+            ch, se = v["charge"][i_v][use_slots], v["sold"][i_v][use_slots]
+            start_soc = v["soc"][i_v][use_slots][0] - (
+                ch[0] * sc.efficiency - se[0] / 0.92) / fl.at[i_v, "battery_kwh"]
+            soc_df = pd.DataFrame({
+                "time": t_soc.insert(0, t_soc[0] - pd.Timedelta(minutes=15)),
+                "soc": [start_soc * 100, *(v["soc"][i_v][use_slots] * 100)],
+                "signal": ["Return", *("Charge" if c > 1e-6 else "Sell" if x > 1e-6 else "Wait"
+                                       for c, x in zip(ch, se))]})
+            soc_line = alt.Chart(soc_df).mark_line(strokeWidth=2, color=OPTIMISED).encode(
+                x=alt.X("time:T", title=None, scale=dom, axis=x_axis),
+                y=alt.Y("soc:Q", title=None, scale=alt.Scale(domain=[0, 100]),
+                        axis=alt.Axis(values=[0, 25, 50, 75, 100], minExtent=56, maxExtent=56)))
+            soc_hover = alt.Chart(soc_df).mark_point(size=120, opacity=0).encode(
+                x="time:T", y="soc:Q",
+                tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
+                         alt.Tooltip("soc:Q", format=".0f", title="Battery level (%)"),
+                         alt.Tooltip("signal:N", title="Signal")])
+            floor_df = pd.DataFrame({"soc": [min_soc], "time": [t_hi],
+                                     "label": [f"minimum for selling, {min_soc}%"]})
+            floor = alt.Chart(floor_df).mark_rule(color="#191919", strokeDash=[6, 4]).encode(y="soc:Q")
+            floor_txt = alt.Chart(floor_df).mark_text(
+                align="right", dx=-6, dy=10, color="#666666", fontSize=12).encode(
+                x=alt.X("time:T", scale=dom), y="soc:Q", text="label:N")
+            st.altair_chart((floor + floor_txt + soc_line + soc_hover).properties(
+                height=190), width="stretch")
+
     # Schedule per vehicle and export for a charge point management system
     table = blocks.assign(window=blocks["start"].dt.strftime("%H:%M") + "–" +
                           blocks["end"].dt.strftime("%H:%M")) \
@@ -538,6 +634,14 @@ with tab_plan:
             charging_windows=("window", ", ".join), energy_kwh=("energy_kwh", "sum"),
             cost_eur=("cost_eur", "sum")).reset_index()
     table = windows.merge(table, on=["vehicle_id", "model"], how="left")
+    table["selling_windows"], table["sold_kwh"] = "–", 0.0
+    if v2g_on:
+        table["cost_eur"] = v["net_eur"]
+        if len(sells):
+            sw = (sells["start"].dt.strftime("%H:%M") + "–" + sells["end"].dt.strftime("%H:%M")) \
+                .groupby(sells["vehicle_id"]).agg(", ".join)
+            table["selling_windows"] = table["vehicle_id"].map(sw).fillna("–")
+            table["sold_kwh"] = v["sold"].sum(axis=1)
     table["plug_in"] = table["plug_in"].dt.strftime("%H:%M")
     table["leave"] = table["leave"].dt.strftime("%H:%M")
     table["status"] = ["Short" if s > 0.5 else "Ready" for s in short]
@@ -545,8 +649,9 @@ with tab_plan:
     st.markdown("##### Schedule by vehicle")
     exp_l, exp_r = st.columns([1, 2], vertical_alignment="center")
     with exp_l:
-        export = blocks.assign(start=blocks["start"].dt.strftime("%Y-%m-%d %H:%M"),
-                               end=blocks["end"].dt.strftime("%Y-%m-%d %H:%M")).round(3)
+        export = all_blocks if v2g_on else blocks
+        export = export.assign(start=export["start"].dt.strftime("%Y-%m-%d %H:%M"),
+                               end=export["end"].dt.strftime("%Y-%m-%d %H:%M")).round(3)
         st.download_button("Download schedule (CSV)", export.to_csv(index=False),
                            file_name=f"charging_schedule_{night}.csv", mime="text/csv",
                            type="primary", width="stretch",
@@ -562,19 +667,26 @@ with tab_plan:
             st.caption(f"Chargers without smart control: set a timer for **{t_from:%H:%M} to "
                        f"{t_from + pd.Timedelta(hours=4):%H:%M}**, the cheapest 4 hours of "
                        f"this night.")
+    v2g_cols = ["selling_windows", "sold_kwh"] if v2g_on else []
     st.dataframe(
-        table[["vehicle_id", "model", "plug_in", "charging_windows", "leave", "energy_kwh",
-               "cost_eur", "status"]],
+        table[["vehicle_id", "model", "plug_in", *v2g_cols[:1], "charging_windows", "leave",
+               "energy_kwh", *v2g_cols[1:], "cost_eur", "status"]],
         hide_index=True, width="stretch", height=min(420, 36 * (len(table) + 1)),
         column_config={
             "vehicle_id": st.column_config.TextColumn("Vehicle", width="small"),
             "model": "Model", "plug_in": "Plugs in",
             "charging_windows": st.column_config.TextColumn("Charge during", width="medium"),
             "leave": "Leaves",
-            "energy_kwh": st.column_config.ProgressColumn(
+            "selling_windows": st.column_config.TextColumn("Sell during", width="medium"),
+            "sold_kwh": st.column_config.NumberColumn("Sold back", format="%.0f kWh"),
+            "energy_kwh": st.column_config.NumberColumn("Charged", format="%.0f kWh")
+            if v2g_on else st.column_config.ProgressColumn(
                 "Energy", format="%.0f kWh", min_value=0,
                 max_value=float(max(table["energy_kwh"].max(), 1))),
-            "cost_eur": st.column_config.NumberColumn("Cost", format="%.2f EUR"),
+            "cost_eur": st.column_config.NumberColumn(
+                "Net cost" if v2g_on else "Cost", format="%.2f EUR",
+                help="Charging cost, minus income from selling, plus battery wear"
+                if v2g_on else None),
             "status": st.column_config.TextColumn("Status", width="small")})
 
 # ---------- savings report ----------
@@ -593,7 +705,7 @@ with tab_report:
         st.stop()
     sc_period = replace(sc, start=str(period[0]), end=str(period[1]))
     with st.spinner("Planning every night of the period..."):
-        res = run(sc_period, DB_KEY)
+        res = run(replace(sc_period, v2g=False), DB_KEY)
     nights, profile = res["nights"], res["profile"]
     if nights.empty:
         st.warning("No complete nights in this period. Choose a longer period.")
@@ -630,23 +742,63 @@ with tab_report:
                 f"100 MWh usually have power metering, and time-of-use grid fees under "
                 f"Module 3 then do not apply.")
 
+    # V2G on top: solved separately, because it takes longer than smart charging alone
+    v2g_nights = None
+    if v2g_on:
+        ready = n_vehicles <= BIG_FLEET or st.session_state.get("v2g_report") == sc_period
+        if not ready and st.button(f"Calculate V2G for {n_vehicles} vehicles",
+                                   help="Takes about a minute for a large fleet."):
+            st.session_state["v2g_report"], ready = sc_period, True
+        if ready:
+            with st.spinner("Planning V2G for every night of the period..."):
+                v2g_nights = run(sc_period, DB_KEY)["nights"]
+    if v2g_nights is not None:
+        gain = co - v2g_nights["cost_v2g"].sum()
+        wear = v2g_nights["wear_eur"].sum()
+        yr = 365 / n_nights / n_vehicles
+        gain_yr, wear_yr = gain * yr, wear * yr
+        rng = (f"{gain_yr - wear_yr:,.0f} to {gain_yr + wear_yr:,.0f} EUR if this plan causes "
+               f"twice the wear, or none" if wear_yr >= 1 else "battery wear not counted")
+        st.markdown('<div class="planhead"><div class="title">What V2G adds to smart charging'
+                    '</div></div><div class="kpis">'
+                    + card("V2G gain per vehicle", f"{gain_yr:,.0f} <span class='unit'>EUR/yr</span>",
+                           rng)
+                    + card("Smart charging alone",
+                           f"{per_vehicle_year:,.0f} <span class='unit'>EUR/yr</span>",
+                           "per vehicle, against charging on arrival")
+                    + card("Fleet gain from V2G", f"{gain:,.0f} <span class='unit'>EUR</span>",
+                           f"over {n_nights} nights")
+                    + card("Sold back", f"{v2g_nights['sold_mwh'].sum():,.1f} "
+                           f"<span class='unit'>MWh</span>",
+                           f"{v2g_nights['sold_mwh'].sum() / energy:.0%} of the energy the fleet needs")
+                    + card("Battery wear", f"{wear:,.0f} <span class='unit'>EUR</span>",
+                           "already taken off the gain")
+                    + "</div>", unsafe_allow_html=True)
+        nights = nights.merge(v2g_nights[["night", "cost_v2g", "wear_eur", "sold_mwh"]], on="night")
+
     m = nights.assign(month=pd.to_datetime(nights["night"]).dt.strftime("%b")) \
-              .groupby("month", sort=False)[["cost_base", "cost_opt"]].sum().reset_index()
-    m_long = m.rename(columns={"cost_base": "Charge on arrival", "cost_opt": "Optimised"}) \
-              .melt(id_vars="month", var_name="strategy", value_name="cost")
+              .groupby("month", sort=False)[[c for c in ("cost_base", "cost_opt", "cost_v2g")
+                                             if c in nights]].sum().reset_index()
+    three = "cost_v2g" in m
+    names = {"cost_base": "Charge on arrival", "cost_opt": "Smart charging" if three else "Optimised",
+             "cost_v2g": "V2G"}
+    m_long = m.rename(columns=names).melt(id_vars="month", var_name="strategy", value_name="cost")
     with st.container(border=True):
         st.altair_chart(
             alt.Chart(m_long).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
                 x=alt.X("month:N", title=None, sort=list(m["month"]),
                         axis=alt.Axis(labelAngle=0)),
-                xOffset=alt.XOffset("strategy:N", sort=["Charge on arrival", "Optimised"]),
+                xOffset=alt.XOffset("strategy:N", sort=THREE_CASES if three else
+                                    ["Charge on arrival", "Optimised"]),
                 y=alt.Y("cost:Q", title="EUR"),
-                color=alt.Color("strategy:N", title=None, scale=STRATEGY_COLOUR,
+                color=alt.Color("strategy:N", title=None,
+                                scale=THREE_COLOURS if three else STRATEGY_COLOUR,
                                 legend=alt.Legend(orient="top")),
                 tooltip=[alt.Tooltip("month:N", title="Month"),
                          alt.Tooltip("strategy:N", title="Strategy"),
                          alt.Tooltip("cost:Q", format=",.0f", title="Cost (EUR)")],
-            ).properties(height=280, title="Electricity cost per month"),
+            ).properties(height=280, title="Electricity cost per month"
+                         + (" (V2G: net of sales, including battery wear)" if three else "")),
             width="stretch")
     st.download_button("Download nightly results (CSV)", nights.to_csv(index=False),
                        file_name="fleet_charging_results.csv", mime="text/csv")
@@ -749,6 +901,21 @@ with tab_method:
             "energy use varies by ±20% around the chosen share.\n"
             "- Constant charging power, 92% charging efficiency, target charge 90%.\n"
             "- The fleet does not move the market. Days without SDAC prices on ENTSO-E are skipped."
+        )
+        st.markdown(
+            "#### Vehicle-to-grid (V2G)\n"
+            "With V2G switched on, the plan tracks each battery's level and may also sell power "
+            "back at the day-ahead price. A vehicle sells only if the price covers recharging, "
+            "losses (8% each way) and battery wear, it stays above the minimum charge, and it "
+            "still leaves with the same charge. It never sells at negative prices.\n\n"
+            "**Battery wear** is an estimate: 4 ct per kWh sold for the ID. Buzz Cargo and "
+            "E-Transit (assumed NMC cells) and 1 ct for the eSprinter (LFP). It comes from "
+            "[ageing models published by NREL](https://github.com/NatLabRockies/BLAST-Lite) for "
+            "similar large cells, projected over 8 years, not from tests on these vehicles. "
+            "Temperature is assumed constant and pack effects are not included.\n\n"
+            "**Fees.** Power sold back is assumed to be refunded for other charges and for the "
+            "lowest grid fee of the night. In practice this depends on rules that are still being "
+            "introduced and on the contract."
         )
     with right:
         st.markdown("#### Vehicles")

@@ -13,6 +13,9 @@ interactive use:
   as a linear programme with HiGHS (through SciPy). Energy that cannot be
   delivered is allowed at a high penalty, so the model never fails and the
   shortfall is reported instead.
+- With V2G switched on, each night is solved as a linear programme that tracks
+  every vehicle's battery level and may sell energy back at the day-ahead
+  price. This is the fast version of v2g.py.
 """
 
 from dataclasses import dataclass
@@ -32,6 +35,10 @@ MODELS = {
     "Mercedes eSprinter": (113, 11),
     "Ford E-Transit": (68, 11),
 }
+
+# Battery wear in EUR per kWh sold back, from battery_wear.py (NMC about 4 ct, LFP about 1 ct)
+WEAR_EUR_KWH = {"VW ID. Buzz Cargo": 0.04, "Mercedes eSprinter": 0.01, "Ford E-Transit": 0.04}
+EFF_DISCHARGE = 0.92       # battery to grid
 
 
 @dataclass
@@ -53,6 +60,10 @@ class Scenario:
     tariff: tuple | None = None           # time-variable grid fee, see grid_fee(); None = off
     efficiency: float = 0.92
     ready_margin_min: int = 0             # charging must finish this long before departure
+    v2g: bool = False                     # allow vehicles to sell energy back
+    min_soc_pct: float = 20.0             # never sell below this level
+    wear_factor: float = 1.0              # scales WEAR_EUR_KWH (0 = no wear, 2 = double)
+    refund_fees: bool = True              # fees and taxes on energy sold back are refunded
     seed: int = 42
 
 
@@ -150,6 +161,85 @@ def _solve_limited(price, cap, need, limit_kwh):
     return drawn, res.x[n:]
 
 
+def _solve_v2g(buy, sell, cap, start, end, floor, battery, wear, eff, limit_kwh=None):
+    """LP for one night with selling back. All prices in EUR/MWh, energy in kWh.
+    buy, sell: (T,) price paid and received; cap: (V, T); the rest: (V,).
+    Returns charge (V, T), sold (V, T) and energy that could not be charged (V,)."""
+    V, T = cap.shape
+    vi, ti = np.nonzero(cap > 0)          # ordered by vehicle, then time
+    n = len(vi)
+    k = np.arange(n)
+    first = np.r_[True, vi[1:] != vi[:-1]]
+    last = np.r_[vi[1:] != vi[:-1], True]
+    # A vehicle that returns below its minimum charge only charges that night. Nobody
+    # sells while the buying price is negative.
+    may_sell = (start[vi] >= floor[vi]) & (buy[ti] >= 0)
+    low = np.minimum(start, floor)[vi]
+    # variables: charge (n), sold (n), level at end of slot (n), unmet (V)
+    c = np.concatenate([buy[ti] / 1000, wear[vi] - sell[ti] / 1000, np.zeros(n),
+                        np.full(V, UNMET_PENALTY / 1000)])
+    lb = np.concatenate([np.zeros(2 * n), low, np.zeros(V)])
+    ub = np.concatenate([cap[vi, ti], cap[vi, ti] * may_sell, battery[vi], np.full(V, np.inf)])
+    # level = level before + eff * charge - sold / EFF_DISCHARGE
+    chain = k[~first]
+    rows = [k, k, k, chain]
+    cols = [k, n + k, 2 * n + k, 2 * n + chain - 1]
+    vals = [np.full(n, -eff), np.full(n, 1 / EFF_DISCHARGE), np.ones(n), -np.ones(len(chain))]
+    # departure level, or an unmet amount (in grid kWh)
+    lv = vi[last]
+    m = len(lv)
+    rows += [n + np.arange(m)] * 2
+    cols += [2 * n + k[last], 3 * n + lv]
+    vals += [np.ones(m), np.full(m, eff)]
+    a_eq = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                      shape=(n + m, 3 * n + V))
+    b_eq = np.concatenate([np.where(first, start[vi], 0.0), end[lv]])
+    a_ub = b_ub = None
+    if limit_kwh is not None:             # the depot limit holds in both directions
+        one = np.ones(n)
+        a_ub = coo_matrix((np.concatenate([one, -one, -one, one]),
+                           (np.concatenate([ti, ti, T + ti, T + ti]),
+                            np.concatenate([k, n + k, k, n + k]))), shape=(2 * T, 3 * n + V))
+        b_ub = np.full(2 * T, limit_kwh)
+    res = linprog(c, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq,
+                  bounds=np.column_stack([lb, ub]), method="highs")
+    if res.x is None:
+        raise RuntimeError(f"V2G plan not solved: {res.message}")
+    charge, sold = np.zeros_like(cap), np.zeros_like(cap)
+    charge[vi, ti], sold[vi, ti] = res.x[:n], res.x[n:2 * n]
+    return charge, sold, res.x[3 * n:]
+
+
+def _v2g_night(sc, fleet, price, fee, cap, start, need, opt, unmet):
+    """Charging and selling plan for one night, starting from the smart charging plan."""
+    battery = fleet["battery_kwh"].to_numpy(float)
+    wear = fleet["model"].map(WEAR_EUR_KWH).to_numpy(float) * sc.wear_factor
+    floor = battery * sc.min_soc_pct / 100
+    buy = price + fee + sc.extra_eur_mwh
+    # Refund the flat charges and the lowest grid fee of the night, so that fees alone
+    # can never make selling profitable
+    refund = sc.extra_eur_mwh + fee.min() if sc.refund_fees else 0.0
+    sell = price + refund
+    charge, sold, short = opt.copy(), np.zeros_like(opt), unmet.copy()
+
+    limited = sc.depot_limit_kw is not None
+    # Skip vehicles for which no pair of slots covers losses and wear
+    inside = cap > 0
+    best_sell = np.where(inside & (buy >= 0), sell, -np.inf).max(axis=1) - wear * 1000
+    best_buy = np.where(inside, buy, np.inf).min(axis=1)
+    pays = (best_sell > best_buy / (sc.efficiency * EFF_DISCHARGE)) & (start >= floor)
+    pick = np.arange(len(fleet)) if limited and pays.any() else np.flatnonzero(pays)
+    if len(pick):
+        charge[pick], sold[pick], short[pick] = _solve_v2g(
+            buy, sell, cap[pick], start[pick], start[pick] + sc.efficiency * need[pick],
+            floor[pick], battery[pick], wear[pick], sc.efficiency,
+            sc.depot_limit_kw * SLOT_H if limited else None)
+    level = start[:, None] + np.cumsum(charge * sc.efficiency - sold / EFF_DISCHARGE, axis=1)
+    return {"charge": charge, "sold": sold, "soc": level / battery[:, None], "sell_price": sell,
+            "wear_eur": sold.sum(axis=1) * wear, "short": short,
+            "net_eur": ((charge * buy - sold * sell).sum(axis=1)) / 1000 + sold.sum(axis=1) * wear}
+
+
 def plan_night(prices: pd.Series, sc: Scenario, d, fleet: pd.DataFrame | None = None):
     """Baseline and optimised schedules for one night (12:00 on day d to 12:00 the next day).
 
@@ -192,10 +282,15 @@ def plan_night(prices: pd.Series, sc: Scenario, d, fleet: pd.DataFrame | None = 
         unmet = np.zeros(V)
     else:
         opt, unmet = _solve_limited(total, cap, need, sc.depot_limit_kw * SLOT_H)
-    return {"idx": idx, "minutes": minutes, "price": price, "fee": fee, "total": total,
-            "arr": arr, "dep": dep,
-            "ready": ready, "need": need, "short": need_grid - need + unmet,
-            "base": base, "opt": opt, "fleet": fleet}
+    r = {"idx": idx, "minutes": minutes, "price": price, "fee": fee, "total": total,
+         "arr": arr, "dep": dep,
+         "ready": ready, "need": need, "short": need_grid - need + unmet,
+         "base": base, "opt": opt, "fleet": fleet}
+    if sc.v2g:
+        start = battery * sc.target_soc_pct / 100 - use      # level on return
+        r["v2g"] = _v2g_night(sc, fleet, price, fee, cap, start, need, opt, unmet)
+        r["v2g"]["short"] = need_grid - need + r["v2g"]["short"]
+    return r
 
 
 def simulate(prices: pd.Series, sc: Scenario, missing: set = frozenset()):
@@ -222,34 +317,53 @@ def simulate(prices: pd.Series, sc: Scenario, missing: set = frozenset()):
             "peak_opt_kw": opt.max() / SLOT_H,
             "unmet_kwh": r["short"].sum(),
         })
-        profile_rows.append(pd.DataFrame({
+        prof = pd.DataFrame({
             "minute": r["minutes"], "price": r["total"],
             "base_kw": base / SLOT_H, "opt_kw": opt / SLOT_H, "night": d,
-        }))
+        })
+        if sc.v2g:
+            v = r["v2g"]
+            net = v["charge"].sum(axis=0) - v["sold"].sum(axis=0)
+            per_night[-1].update({"cost_v2g": v["net_eur"].sum(), "wear_eur": v["wear_eur"].sum(),
+                                  "sold_mwh": v["sold"].sum() / 1000,
+                                  "unmet_v2g_kwh": v["short"].sum()})
+            prof["v2g_kw"] = net / SLOT_H
+        profile_rows.append(prof)
 
     nights_df = pd.DataFrame(per_night)
     profile = pd.concat(profile_rows) if profile_rows else pd.DataFrame()
     return {"nights": nights_df, "profile": profile, "fleet": fleet}
 
 
-def charging_blocks(r: dict, which: str = "opt") -> pd.DataFrame:
-    """Turn a night's schedule into contiguous charging blocks per vehicle:
-    vehicle_id, start, end, average power (kW), energy (kWh), cost (EUR)."""
-    sched, idx, price, fleet = r[which], r["idx"], r["total"], r["fleet"]
+def _runs(sched, idx, price, fleet):
+    """Contiguous blocks of a (V, T) schedule: start, end, average kW, kWh, EUR."""
     rows = []
     for v, vid in enumerate(fleet["vehicle_id"]):
-        on = sched[v] > 1e-6
-        t = 0
-        while t < len(on):
-            if not on[t]:
-                t += 1
-                continue
-            s = t
-            while t < len(on) and on[t]:
-                t += 1
+        on = np.r_[False, sched[v] > 1e-6, False].astype(int)
+        for s, t in zip(np.flatnonzero(np.diff(on) == 1), np.flatnonzero(np.diff(on) == -1)):
             e_kwh = sched[v, s:t].sum()
             rows.append({"vehicle_id": vid, "model": fleet["model"].iat[v],
                          "start": idx[s], "end": idx[s] + pd.Timedelta(minutes=15 * (t - s)),
                          "power_kw": e_kwh / ((t - s) * SLOT_H), "energy_kwh": e_kwh,
                          "cost_eur": (sched[v, s:t] * price[s:t]).sum() / 1000})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["vehicle_id", "model", "start", "end", "power_kw",
+                                       "energy_kwh", "cost_eur"])
+
+
+def charging_blocks(r: dict, which: str = "opt") -> pd.DataFrame:
+    """Turn a night's schedule into contiguous charging blocks per vehicle:
+    vehicle_id, start, end, average power (kW), energy (kWh), cost (EUR)."""
+    return _runs(r[which], r["idx"], r["total"], r["fleet"])
+
+
+def v2g_blocks(r: dict) -> pd.DataFrame:
+    """The same for the V2G plan, with an action column. For SELL blocks the cost
+    is negative: it is income, before battery wear."""
+    v = r["v2g"]
+    charge = _runs(v["charge"], r["idx"], r["total"], r["fleet"])
+    sell = _runs(v["sold"], r["idx"], -v["sell_price"], r["fleet"])
+    charge.insert(2, "action", "CHARGE")
+    sell.insert(2, "action", "SELL")
+    if sell.empty:
+        return charge
+    return pd.concat([charge, sell]).sort_values(["vehicle_id", "start"]).reset_index(drop=True)
