@@ -33,7 +33,7 @@ Charging on arrival lands right on the evening price peak, so the fleet pays 30%
 
 V2G adds **about 130 EUR per van** on top of smart charging, or about 88 EUR if battery wear costs twice the estimate. Smart charging does most of the work. This is a what-if simulation: it assumes V2G-capable vans, chargers and contracts, and that fees and taxes on power sold back are refunded.
 
-`battery_wear.py` estimates the wear: about 4 ct per kWh sold for NMC cells and 1 ct for LFP. It uses ageing models published by NREL ([BLAST-Lite](https://github.com/NatLabRockies/BLAST-Lite)) for similar large cells, not tests on these vans' batteries. The dashboard has the same V2G option as a switch, off by default.
+`battery_wear.py` estimates the wear: about 4 ct per kWh sold for NMC cells and 1 ct for LFP. It uses ageing models published by NREL ([BLAST-Lite](https://github.com/NatLabRockies/BLAST-Lite)) for similar large cells, not tests on these vans' batteries. As a second check, the LFP ageing model of [Schimpe et al. (2018)](https://doi.org/10.1149/2.1181714jes), fitted to a small 3 Ah cell, gives close to 0 ct for the same schedules, so 1 ct is the more cautious figure. The dashboard has the same V2G option as a switch, off by default.
 
 ## How it works
 
