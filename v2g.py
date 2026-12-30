@@ -26,10 +26,19 @@ from baseline import (DB_PATH, SLOT_H, add_cost, baseline_schedule,
 from fleet import EFFICIENCY
 from optimise import build_model, extract_schedule, session_slots, solve
 
-WEAR_EUR_KWH = 0.05          # PLACEHOLDER battery wear per kWh sold, to be replaced by PyBaMM
+# Battery wear per kWh sold, from battery_wear.py: NMC about 4 ct, LFP about 1 ct
+WEAR_EUR_KWH = {"VW ID. Buzz Cargo": 0.04, "Ford E-Transit": 0.04, "Mercedes eSprinter": 0.01}
 MIN_SOC = 0.20               # a van never sells below this level
 EFF_CHARGE = EFFICIENCY      # grid to battery, same as the other cases
 EFF_DISCHARGE = 0.92         # battery to grid (assumed), so about 85% round trip
+
+
+def wear_per_session(sessions, wear):
+    """Wear cost per session. wear is one number for all vans, or a dict by model."""
+    ses = sessions.set_index("session_id")
+    if isinstance(wear, dict):
+        return ses["model"].map(wear)
+    return pd.Series(wear, index=ses.index)
 
 
 def build_v2g_model(sessions, pairs, prices, wear=WEAR_EUR_KWH, min_soc=MIN_SOC):
@@ -44,6 +53,9 @@ def build_v2g_model(sessions, pairs, prices, wear=WEAR_EUR_KWH, min_soc=MIN_SOC)
     # Same energy as the other two cases, so the comparison is like for like
     end = {s: start[s] + EFF_CHARGE * ses.at[s, "energy_needed_kwh"] for s in slots_of}
     slot_max = (ses["charger_kw"] * SLOT_H).to_dict()
+    wear_s = wear_per_session(sessions, wear).to_dict()
+    if any(pd.isna(w) for w in wear_s.values()):
+        raise ValueError("WEAR_EUR_KWH has no value for one of the van models")
 
     m.P = pyo.Set(initialize=keys, dimen=2)
     m.charge = pyo.Var(m.P, bounds=lambda m, s, t: (0, slot_max[s]))   # kWh bought
@@ -81,7 +93,8 @@ def build_v2g_model(sessions, pairs, prices, wear=WEAR_EUR_KWH, min_soc=MIN_SOC)
 
     # Net cost in EUR: energy bought, minus energy sold, plus battery wear
     m.cost = pyo.Objective(
-        expr=sum(price[k] / 1000 * (m.charge[k] - m.sell[k]) + wear * m.sell[k] for k in keys),
+        expr=sum(price[k] / 1000 * (m.charge[k] - m.sell[k]) + wear_s[k[0]] * m.sell[k]
+                 for k in keys),
         sense=pyo.minimize)
     return m
 
@@ -101,11 +114,11 @@ def extract_v2g(m, sessions, prices):
     return df
 
 
-def totals(v2g, wear=WEAR_EUR_KWH):
+def totals(v2g, sessions, wear=WEAR_EUR_KWH):
     """Yearly EUR and kWh figures for the V2G case."""
     p = v2g["price_eur_mwh"] / 1000
     bought, sold = (v2g["charge_kwh"] * p).sum(), (v2g["sell_kwh"] * p).sum()
-    wear_eur = wear * v2g["sell_kwh"].sum()
+    wear_eur = (v2g["session_id"].map(wear_per_session(sessions, wear)) * v2g["sell_kwh"]).sum()
     return {"bought_eur": bought, "sold_eur": sold, "wear_eur": wear_eur,
             "net_eur": bought - sold + wear_eur, "sold_kwh": v2g["sell_kwh"].sum()}
 
@@ -122,13 +135,14 @@ if __name__ == "__main__":
     print("Solving smart charging ...")
     smart_model = build_model(sessions, pairs, prices)
     solve(smart_model)
-    smart = add_cost(extract_schedule(smart_model, sessions), prices)["cost_eur"].sum()
+    smart_schedule = add_cost(extract_schedule(smart_model, sessions), prices)
+    smart = smart_schedule["cost_eur"].sum()
 
     print("Solving V2G (this can take a minute or two) ...")
     v2g_model = build_v2g_model(sessions, pairs, prices)
     solve(v2g_model)
     v2g = extract_v2g(v2g_model, sessions, prices)
-    r = totals(v2g)
+    r = totals(v2g, sessions)
 
     n = sessions["vehicle_id"].nunique()
     print(f"\n1. Charge on arrival : {arrival:>8,.0f} EUR")
@@ -136,10 +150,16 @@ if __name__ == "__main__":
     print(f"3. V2G, net          : {r['net_eur']:>8,.0f} EUR")
     print(f"     energy bought   : {r['bought_eur']:>8,.0f} EUR")
     print(f"     energy sold     : {-r['sold_eur']:>8,.0f} EUR  ({r['sold_kwh'] / 1000:.1f} MWh)")
-    print(f"     battery wear    : {r['wear_eur']:>8,.0f} EUR  (placeholder {WEAR_EUR_KWH:.2f} EUR/kWh)")
+    print(f"     battery wear    : {r['wear_eur']:>8,.0f} EUR")
     gain = smart - r["net_eur"]
     print(f"\nV2G earns {gain:,.0f} EUR on top of smart charging, "
           f"{gain / n:,.0f} EUR per van over the period")
+
+    print("\nPer van:  kWh sold   gain over smart charging (EUR)")
+    smart_v = smart_schedule.groupby("vehicle_id")["cost_eur"].sum()
+    for van, d in v2g.groupby("vehicle_id"):
+        t = totals(d, sessions)
+        print(f"  {van}  {t['sold_kwh']:>8,.0f}   {smart_v[van] - t['net_eur']:>6,.0f}")
 
     v2g.to_csv("v2g_schedule.csv", index=False, float_format="%.4f")
     print("Saved v2g_schedule.csv")
