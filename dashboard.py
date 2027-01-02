@@ -861,7 +861,10 @@ with tab_report:
                     + "</div>", unsafe_allow_html=True)
         nights = nights.merge(v2g_nights[["night", "cost_v2g", "wear_eur", "sold_mwh"]], on="night")
 
-    m = nights.assign(month=pd.to_datetime(nights["night"]).dt.strftime("%b")) \
+    # Add the year to the labels once the period reaches the same month of the next year
+    dates = pd.to_datetime(nights["night"])
+    repeats = dates.dt.to_period("M").nunique() > dates.dt.month.nunique()
+    m = nights.assign(month=dates.dt.strftime("%b %y" if repeats else "%b")) \
               .groupby("month", sort=False)[[c for c in ("cost_base", "cost_opt", "cost_v2g")
                                              if c in nights]].sum().reset_index()
     three = "cost_v2g" in m
