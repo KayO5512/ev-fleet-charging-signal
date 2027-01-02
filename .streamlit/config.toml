@@ -1,10 +1,13 @@
 [theme]
 base = "light"
-primaryColor = "#257de0"
-backgroundColor = "#f6f7f9"
-secondaryBackgroundColor = "#ffffff"
-textColor = "#191919"
-font = "sans serif"
+primaryColor = "#0078b4"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f5f6fa"
+textColor = "#0b2545"
+borderColor = "#d3dbe6"
+baseRadius = "12px"
+buttonRadius = "full"
+font = "Figtree:https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&display=swap"
 
 [client]
 toolbarMode = "viewer"

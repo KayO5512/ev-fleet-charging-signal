@@ -30,7 +30,7 @@ from planner import (MODELS, WEAR_EUR_KWH, Scenario, _nights, charging_blocks, m
                      plan_night, simulate, v2g_blocks)
 
 st.set_page_config(page_title="Fleet Charging Planner", page_icon="⚡", layout="wide",
-                   initial_sidebar_state="expanded")
+                   initial_sidebar_state="collapsed")
 
 DB_PATH = "prices.db"
 GRID_FEES = pd.read_csv("grid_fees.csv", dtype=str).fillna("")      # one row per operator and year
@@ -38,68 +38,97 @@ FEE_OPERATORS = list(GRID_FEES.drop_duplicates("operator").itertuples())
 BNETZA_14A = "https://www.bundesnetzagentur.de/DE/Vportal/Energie/SteuerbareVBE/Netzentgelt_table.html"
 TZ = "Europe/Berlin"
 
-NAVY = "#0b1f3a"
-OPTIMISED = "#257de0"   # categorical slot 1
-BASELINE = "#f47230"    # categorical slot 2
-V2G = "#00b894"         # categorical slot 3
-NEUTRAL = "#8c8c8c"
+BLUE = "#0055a5"        # page header and opening panel
+CYAN = "#00b4eb"        # main buttons, charging on blue
+AMBER = "#ffc247"       # selling back on blue
+INK = "#0b2545"
+OPTIMISED = "#0090c8"   # charging, smart charging
+BASELINE = "#8296ab"    # charge on arrival, the quiet reference
+V2G = "#d97500"         # selling back
 
 # ---------- look and feel ----------
 
 st.markdown(f"""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-html, body, [class*="css"], .stMarkdown, button, input, label {{ font-family: 'Inter', sans-serif; }}
 #MainMenu, footer {{ visibility: hidden; }}
-.block-container {{ padding-top: 3.2rem; max-width: 1280px; }}
+.block-container {{ padding: 0 max(1.25rem, 3vw) 3rem; max-width: 1240px; }}
+[data-testid="stHeader"] {{ background: transparent; }}
+section[data-testid="stSidebar"] h2 {{ font-size: 1.05rem; font-weight: 700; padding: 1.1rem 0 .1rem; }}
 
-section[data-testid="stSidebar"] {{ background: {NAVY}; }}
-section[data-testid="stSidebar"] * {{ color: #e8eef7; }}
-section[data-testid="stSidebar"] h2 {{ font-size: .78rem; letter-spacing: .14em; text-transform: uppercase;
-    color: #9cc4f2 !important; margin: 1.2rem 0 .2rem; }}
-section[data-testid="stSidebar"] [data-baseweb="select"] * {{ color: #191919; }}
-section[data-testid="stSidebar"] [data-baseweb="input"] *,
-section[data-testid="stSidebar"] input {{ color: #191919 !important; -webkit-text-fill-color: #191919; }}
+/* Blue bands run the full width of the page */
+.st-key-top, .stTabs [role="tablist"], .st-key-hero {{
+    background: {BLUE}; box-shadow: 0 0 0 100vmax {BLUE}; clip-path: inset(-1.5rem -100vmax -1.1rem); }}
+.st-key-top {{ padding: 2.6rem 0 .5rem; }}
+.topbar {{ display: flex; flex-wrap: wrap; gap: .3rem 2rem; justify-content: space-between;
+          align-items: baseline; color: #ffffff; }}
+.topbar .product {{ font-size: 1.25rem; font-weight: 800; }}
+.topbar .badge {{ font-size: .88rem; color: #d6e7f7; }}
 
-.topbar {{ display: flex; justify-content: space-between; align-items: flex-end;
-          border-bottom: 1px solid #e4e7ec; padding-bottom: .9rem; margin-bottom: 1.2rem; }}
-.topbar .product {{ font-size: 1.6rem; font-weight: 800; color: {NAVY}; letter-spacing: -.01em; }}
-.topbar .tagline {{ color: #666666; font-size: .95rem; margin-top: .15rem; }}
-.topbar .badge {{ font-size: .75rem; color: #1d63b8; background: #e8f1fc; border-radius: 999px;
-                 padding: .3rem .75rem; font-weight: 600; white-space: nowrap; }}
+.stTabs [role="tablist"] {{ gap: .5rem; padding: 0 0 .4rem; border: 0; flex-wrap: wrap;
+    clip-path: inset(0 -100vmax -1.1rem); }}
+.stTabs [role="tab"] {{ border: 1px solid transparent; border-radius: 999px; padding: .45rem 1.1rem;
+                       height: auto; min-height: 44px; }}
+.stTabs [role="tab"] p {{ font-weight: 600; color: #ffffff; }}
+.stTabs [role="tab"]:hover {{ border-color: #8fbbe3; }}
+.stTabs [role="tab"][aria-selected="true"] {{ background: #ffffff; }}
+.stTabs [role="tab"][aria-selected="true"] p {{ color: {BLUE}; }}
+.stTabs .react-aria-SelectionIndicator, .stTabs [role="tablist"]::before,
+.stTabs [role="tablist"]::after {{ display: none; }}
 
-.planhead {{ margin: .2rem 0 .6rem; }}
-.planhead .eyebrow {{ font-size: .75rem; letter-spacing: .14em; text-transform: uppercase;
-                     color: #1d63b8; font-weight: 700; }}
-.planhead .title {{ font-size: 1.35rem; font-weight: 700; color: {NAVY}; margin-top: .15rem; }}
+.st-key-hero {{ padding: 1rem 0 .6rem; clip-path: inset(0 -100vmax); }}
+[data-testid="stCaptionContainer"] {{ opacity: 1; }}
+[data-testid="stCaptionContainer"] p {{ color: #4d5f73; }}
+.st-key-hero label p, .st-key-hero [data-testid="stCaptionContainer"] p {{ color: #d6e7f7; }}
+.hero, .cost {{ color: #ffffff; }}
+.hero .headline {{ font-size: clamp(2rem, 4.6vw, 3.5rem); line-height: 1.06; font-weight: 800;
+                  letter-spacing: -.02em; text-wrap: balance; }}
+.hero .sub {{ font-size: 1.15rem; line-height: 1.5; color: #d6e7f7; margin-top: .9rem; max-width: 56ch;
+             text-wrap: balance; }}
+.hero .links {{ display: flex; flex-wrap: wrap; gap: .8rem; margin-top: 1.5rem; }}
+.hero .links a {{ display: inline-flex; align-items: center; min-height: 50px; padding: 0 1.8rem;
+                 border-radius: 999px; font-weight: 700; text-decoration: none; }}
+.hero .links a.main {{ background: {CYAN}; color: #04284f; }}
+.hero .links a.second {{ border: 1px solid #ffffff; color: #ffffff; }}
+.hero .links {{ margin-bottom: 1rem; }}
+.cost b {{ display: block; font-size: 2.7rem; line-height: 1.15; font-weight: 800; white-space: nowrap; }}
+.cost div {{ color: #d6e7f7; }}
+[data-testid="stExpandSidebarButton"] {{ background: #ffffff; border-radius: 999px; }}
+[data-testid="stExpandSidebarButton"] * {{ color: {BLUE}; }}
+.key {{ display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; color: #d6e7f7; font-size: .92rem; }}
+.key i {{ display: inline-block; width: 13px; height: 13px; border-radius: 3px; margin-right: .5rem;
+         vertical-align: -1px; }}
 
-.kpis {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 1.4rem; }}
-.kpi {{ background: #ffffff; border: 1px solid #e4e7ec; border-radius: 14px; padding: 1rem 1.1rem; }}
-.kpi .label {{ font-size: .72rem; font-weight: 600; color: #666666; text-transform: uppercase; letter-spacing: .07em; }}
-.kpi .value {{ font-size: 1.6rem; font-weight: 800; color: #191919; margin: .3rem 0 .1rem; }}
-.kpi .unit {{ font-size: .9rem; font-weight: 600; }}
-.kpi .note {{ font-size: .8rem; color: #666666; }}
-.kpi .good {{ color: #1a7f4b; font-weight: 600; }}
-.kpi.warn {{ border-color: #f0b429; background: #fffaf0; }}
-@media (max-width: 900px) {{ .kpis {{ grid-template-columns: repeat(2, 1fr); }} }}
+.st-key-fleet {{ background: #f5f6fa; box-shadow: 0 0 0 100vmax #f5f6fa; clip-path: inset(-1rem -100vmax 0);
+                padding: .6rem 0 1.4rem; }}
+.section {{ font-size: 1.35rem; font-weight: 700; color: {INK}; scroll-margin-top: 4rem; }}
 
-.stTabs [role="tab"] {{ background: #ffffff; border: 1px solid #e4e7ec; border-radius: 999px;
-                       padding: .4rem 1.1rem; height: auto; margin-bottom: .6rem; }}
-.stTabs [role="tab"] p {{ font-weight: 600; }}
-.stTabs [role="tab"][aria-selected="true"] {{ background: {NAVY}; border-color: {NAVY}; }}
-.stTabs [role="tab"][aria-selected="true"] p {{ color: #ffffff; }}
+.planhead {{ margin: 1rem 0 .6rem; }}
+.planhead .title {{ font-size: 1.5rem; line-height: 1.25; font-weight: 700; color: {INK}; }}
+
+.kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 12px;
+        margin-bottom: 1.2rem; }}
+.kpi {{ background: #f5f6fa; border-radius: 16px; padding: 1rem 1.2rem; }}
+.kpi .label {{ font-size: .92rem; color: #4d5f73; }}
+.kpi .value {{ font-size: 1.6rem; font-weight: 800; color: {INK}; margin: .1rem 0; }}
+.kpi .unit {{ font-size: .95rem; font-weight: 600; }}
+.kpi .note {{ font-size: .88rem; color: #4d5f73; }}
+
+button[kind="primary"] {{ background: {CYAN}; border-color: {CYAN}; }}
+button[kind="primary"] p {{ color: #04284f; font-weight: 700; }}
+button[kind="primary"]:hover {{ background: #33c5f2; border-color: #33c5f2; }}
+a:focus-visible, button:focus-visible {{ outline: 3px solid {AMBER}; outline-offset: 2px; }}
 </style>
 """, unsafe_allow_html=True)
 
 @alt.theme.register("planner", enable=True)
 def planner_theme():
     return alt.theme.ThemeConfig({"config": {
-    "font": "Inter", "view": {"stroke": None},
-    "axis": {"labelColor": "#666666", "titleColor": "#666666", "gridColor": "#eef0f3",
+    "font": "Figtree", "view": {"stroke": None},
+    "axis": {"labelColor": "#4d5f73", "titleColor": "#4d5f73", "gridColor": "#eef0f3",
              "domainColor": "#d0d4da", "tickColor": "#d0d4da", "labelFontSize": 12,
              "titleFontSize": 12, "titleFontWeight": 500},
-    "legend": {"labelColor": "#191919", "labelFontSize": 12},
-    "title": {"anchor": "start", "fontSize": 14, "fontWeight": 600, "color": "#191919"},
+    "legend": {"labelColor": INK, "labelFontSize": 12},
+    "title": {"anchor": "start", "fontSize": 14, "fontWeight": 600, "color": INK},
 }})
 
 
@@ -271,25 +300,47 @@ if "n" not in st.session_state:
     st.session_state["preset"] = "Urban delivery depot"
     apply_preset()
 
+with st.container(key="top"):
+    st.markdown(f"""<div class="topbar"><div class="product">Fleet Charging Planner</div>
+<div class="badge">Prices until {prices.index.max() + pd.Timedelta(minutes=15):%a %d %b %H:%M}
+(ENTSO-E day-ahead)</div></div>""", unsafe_allow_html=True)
+
+tab_plan, tab_report, tab_patterns, tab_method = st.tabs(
+    ["Charging plan", "Savings report", "Price patterns", "Method and data"])
+
+with tab_plan:
+    hero = st.container(key="hero")     # filled further down, once the plan is known
+    with st.container(key="fleet"):
+        st.markdown('<div class="section" id="your-fleet">Your fleet</div>', unsafe_allow_html=True)
+        c = st.columns([1, 1.25, 1.25, 1.25, 1.1], gap="medium")
+        n_vehicles = c[0].number_input("Number of vans", 1, 200, step=1, key="n")
+        arrive = c[1].slider("Vans return between", 12, 23, key="arrive", format="%d:00")
+        depart = c[2].slider("Vans leave between", 3, 11, key="depart", format="%d:00")
+        daily_use = c[3].slider("Battery used per day (%)", 10, 90, key="use",
+                                help="How much of the battery a typical day of driving empties.")
+        v2g_on = c[4].toggle("Sell power back", value=False, key="v2g",
+                             help="Vans charge when power is cheap and sell some back when it is "
+                                  "expensive (vehicle-to-grid). They still leave with the same "
+                                  "charge.")
+        st.caption("Van models, chargers, grid tariff and more are in the settings panel: open it "
+                   "with the arrows at the top left.")
+
 FLAT, OWN = "Flat grid fee (no time-of-use rates)", "Custom time-of-use rates"
 
 with st.sidebar:
-    st.markdown("### Fleet setup")
+    st.markdown("### More settings")
     st.selectbox("Fleet profile", list(PRESETS), key="preset", on_change=apply_preset,
                  help="Fills in typical values for this kind of operation. Adjust anything below.")
 
-    st.markdown("## Vehicles")
-    n_vehicles = st.slider("Number of vehicles", 1, 200, key="n")
+    st.markdown("## Vans")
     mix_choice = st.selectbox(
-        "Vehicle mix", ["Mixed delivery fleet"] + list(MODELS), key="mix",
+        "Van models", ["Mixed delivery fleet"] + list(MODELS), key="mix",
         help="Mixed: 40% VW ID. Buzz Cargo, 40% Mercedes eSprinter, 20% Ford E-Transit.")
     mix = (0.4, 0.4, 0.2) if mix_choice == "Mixed delivery fleet" else \
         tuple(1.0 if m == mix_choice else 0.0 for m in MODELS)
-    daily_use = st.slider("Battery used per day (%)", 10, 90, key="use",
-                          help="How much of the battery a typical day of driving empties.")
 
     st.markdown("## Depot")
-    charger_kw = st.select_slider("Charger power per vehicle (kW)", [3.7, 7.4, 11.0, 22.0],
+    charger_kw = st.select_slider("Charger power per van (kW)", [3.7, 7.4, 11.0, 22.0],
                                   key="charger",
                                   help="All three van models accept up to 11 kW AC, so 22 kW "
                                        "chargers do not charge them faster.")
@@ -301,12 +352,10 @@ with st.sidebar:
         depot_limit = st.slider("Depot load cap (kW)", 10, int(n_vehicles * 11),
                                 max(10, int(n_vehicles * 11 * 0.6)), step=5)
 
-    st.markdown("## Shift pattern")
-    arrive = st.slider("Vehicles return between", 12, 23, key="arrive", format="%d:00")
-    depart = st.slider("Vehicles leave between", 3, 11, key="depart", format="%d:00")
+    st.markdown("## Timing")
     margin = st.select_slider("Ready before departure", [0, 15, 30, 60, 90, 120], 0,
                               format_func=lambda m: "on time" if m == 0 else f"{m} min early",
-                              help="A safety buffer: every vehicle is fully charged this long "
+                              help="A safety buffer: every van is fully charged this long "
                                    "before it is due to leave.")
     weekdays_only = st.toggle("Weekdays only", key="weekdays")
 
@@ -355,14 +404,11 @@ with st.sidebar:
                             help="Taxes, levies and supplier margin. Charged on every MWh either "
                                  "way, so they change the bill but not the saving.")
 
-    st.markdown("## Vehicle-to-grid (V2G)")
-    v2g_on = st.toggle("Sell power back to the grid", value=False, key="v2g",
-                       help="Vehicles charge when power is cheap and sell some back when it is "
-                            "expensive. They still leave with the same charge.")
     min_soc, wear_factor, refund = 20, 1.0, True
     if v2g_on:
+        st.markdown("## Selling power back")
         min_soc = st.slider("Never sell below (% charge)", 10, 60, 20, step=5,
-                            help="Vehicles that return below this level only charge that night.")
+                            help="Vans that return below this level only charge that night.")
         wear_factor = st.select_slider(
             "Battery wear cost", [0.0, 0.5, 1.0, 1.5, 2.0], 1.0,
             format_func=lambda f: {0.0: "none", 1.0: "estimate"}.get(f, f"{f:g} x estimate"),
@@ -373,7 +419,7 @@ with st.sidebar:
                            help="Power stored and sold back does not carry grid fees and taxes "
                                 "twice. Turn this off to see the result without a refund. It "
                                 "matters only if you set a grid tariff or other charges.")
-        st.caption("What-if simulation: needs vehicles, chargers and a contract that support V2G.")
+        st.caption("What-if simulation: needs vans, chargers and a contract that support V2G.")
 
 # The scenario without a period: used for single nights. The savings report sets the period.
 sc = Scenario(n_vehicles=n_vehicles, mix=mix, charger_kw=charger_kw, daily_use_pct=daily_use,
@@ -390,7 +436,7 @@ if not available:
 # ---------- header ----------
 
 now = pd.Timestamp.now(tz=TZ)
-current_night = (now - pd.Timedelta(hours=12)).date()   # the night vehicles are in (or enter) now
+current_night = (now - pd.Timedelta(hours=9)).date()    # from 09:00 "tonight" is the coming night
 latest = available[-1]
 
 
@@ -398,16 +444,6 @@ def night_name(d):
     """'Tonight', 'Tomorrow night', 'Last night' or None."""
     return {current_night: "Tonight", current_night + pd.Timedelta(days=1): "Tomorrow night",
             current_night - pd.Timedelta(days=1): "Last night"}.get(d)
-
-
-st.markdown(f"""
-<div class="topbar">
-  <div><div class="product">Fleet Charging Planner</div>
-  <div class="tagline">Overnight charging schedules for electric fleets, planned on German
-  day-ahead prices</div></div>
-  <div class="badge">Prices: ENTSO-E day-ahead, DE-LU · available until
-  {prices.index.max() + pd.Timedelta(minutes=15):%a %d %b %H:%M}</div>
-</div>""", unsafe_allow_html=True)
 
 
 @st.fragment(run_every=5)
@@ -420,11 +456,8 @@ def history_notice():
 
 
 if not history_complete():
-    history_notice()
-
-tab_plan, tab_report, tab_patterns, tab_method = st.tabs(
-    ["Charging plan", "Savings report", "Price patterns", "Method and data"])
-
+    with tab_report:
+        history_notice()
 
 def clock(minutes):
     return pd.Timestamp("2000-01-01 12:00") + pd.to_timedelta(minutes, unit="min")
@@ -442,35 +475,22 @@ def card(label, value, note="", tone=""):
             f'<div class="value">{value}</div><div class="note">{note}</div></div>')
 
 
-def cost_card(label, cost, gain, compared_with):
-    """Cost of the night. Below zero the fleet earned money, so it is shown as income."""
-    income = round(cost) < 0
-    return card("Net income" if income else label,
-                f"{abs(cost):,.0f} <span class='unit'>EUR</span>",
-                f"<span class='good'>{gain:,.0f} EUR {'better' if income else 'less'}</span> "
-                f"than {compared_with}")
-
-
 # ---------- charging plan ----------
 
-with tab_plan:
-    head_l, head_r = st.columns([3, 1.3], vertical_alignment="bottom")
-    with head_r:
+with hero:
+    say, pick = st.columns([3, 1], vertical_alignment="top")
+    with pick:
         night = st.selectbox("Night", available[::-1][:60], index=0,
                              format_func=lambda d: (f"{night_name(d)}, " if night_name(d) else "")
                              + f"{d:%a %d %b}")
-    with head_l:
-        nxt = night + pd.Timedelta(days=1)
-        eyebrow = night_name(night) or ("Latest prices" if night == latest else "Past night")
-        st.markdown(f'<div class="planhead"><div class="eyebrow">{eyebrow}</div>'
-                    f'<div class="title">Charging plan, {night:%a %d %b} 12:00 to '
-                    f'{nxt:%a %d %b} 12:00</div></div>', unsafe_allow_html=True)
+        hero_cost = st.empty()
+    hero_text, hero_chart = say.empty(), st.container()
     if latest <= current_night and now.hour < 14:
         nxt_name = night_name(latest + pd.Timedelta(days=1))
-        st.caption(f"Prices for {nxt_name.lower() if nxt_name else 'the next night'} are "
-                   f"published around 13:00. Until then this shows the latest night with "
-                   f"complete prices.")
+        say.caption(f"Prices for {nxt_name.lower() if nxt_name else 'the next night'} are published "
+                    f"around 13:00. Until then this shows the latest night with complete prices.")
 
+with tab_plan:
     plan = plan_night(prices, sc, night)
     p_all = plan["total"] + extra
     opt_load, base_load = plan["opt"].sum(axis=0), plan["base"].sum(axis=0)
@@ -486,51 +506,98 @@ with tab_plan:
     else:
         blocks = charging_blocks(plan, "opt")
     cost_base = (base_load * p_all).sum() / 1000
-    energy_kwh = opt_load.sum()
     peak_kw = opt_load.max() / 0.25
     short = v["short"] if v2g_on else plan["short"]
     n_short = int((short > 0.5).sum())
     first_start = blocks["start"].min() if len(blocks) else None
     last_end = blocks["end"].max() if len(blocks) else None
 
-    ready_txt = (f"all {n_vehicles} vehicles reach their charge" if n_short == 0
-                 else f"{n_short} of {n_vehicles} vehicles short, {short.sum():,.0f} kWh missing")
-    if v2g_on:
-        sold_kwh, extra_gain = v["sold"].sum(), cost_smart - cost_opt
-        sell_txt = f"{sells['start'].min():%H:%M}" if len(sells) else "–"
-        st.markdown(
-            '<div class="kpis">'
-            + card("Selling starts", sell_txt,
-                   f"{sells['vehicle_id'].nunique()} of {n_vehicles} vehicles sell" if len(sells)
-                   else "prices do not cover losses and wear")
-            + card("Charging done", f"{last_end:%H:%M}" if last_end is not None else "–",
-                   ready_txt, "warn" if n_short else "")
-            + card("Sold back", f"{sold_kwh:,.0f} <span class='unit'>kWh</span>",
-                   f"{v['charge'].sum():,.0f} kWh charged")
-            + cost_card("Net cost", cost_opt, extra_gain, "smart charging, "
-                        f"after {v['wear_eur'].sum():,.0f} EUR battery wear")
-            + card("Peak load", f"{max(peak_kw, 0):,.0f} <span class='unit'>kW</span>",
-                   f"up to {max(-opt_load.min() / 0.25, 0):,.0f} kW fed back")
-            + "</div>", unsafe_allow_html=True)
-    else:
-        st.markdown('<div class="kpis">'
-                + card("Charging starts", f"{first_start:%H:%M}" if first_start is not None else "–",
-                       "first vehicle")
-                + card("Charging done", f"{last_end:%H:%M}" if last_end is not None else "–",
-                       ready_txt, "warn" if n_short else "")
-                + card("Energy", f"{energy_kwh:,.0f} <span class='unit'>kWh</span>",
-                       f"{n_vehicles} vehicles")
-                + cost_card("Cost", cost_opt, cost_base - cost_opt, "charging on arrival")
-                + card("Peak load", f"{peak_kw:,.0f} <span class='unit'>kW</span>",
-                       f"cap {depot_limit:,.0f} kW" if depot_limit else
-                       f"{base_load.max() / 0.25:,.0f} kW if charging on arrival")
-                + "</div>", unsafe_allow_html=True)
+    # The answer first: are the vans ready, and what does it cost?
+    past = night < current_night
+    fleet_txt = "Your van" if n_vehicles == 1 else f"All {n_vehicles} vans"
     if n_short:
-        st.warning(f"{n_short} vehicles cannot be fully charged before they leave. Raise the "
+        headline = (f"{n_vehicles - n_short} of {n_vehicles} vans {'were' if past else 'will be'} full"
+                    if n_vehicles > 1 else f"Your van {'was' if past else 'will'} not {'' if past else 'be '}full")
+    else:
+        verb = ("was" if past else "is") if n_vehicles == 1 else ("were" if past else "are")
+        headline = f"{fleet_txt} {verb} ready" + (f" by {last_end:%H:%M}" if last_end is not None else "")
+    if first_start is None:
+        sub = "No charging needed."
+    elif len(sells):
+        who = "It" if n_vehicles == 1 else f"{sells['vehicle_id'].nunique()} of {n_vehicles} vans"
+        sub = (f"{who} {'sold' if past else 'sells' if n_vehicles == 1 else 'sell'} power "
+               f"back from {sells['start'].min():%H:%M}. Charging "
+               f"{'used' if past else 'uses'} the cheapest hours.")
+    elif past:
+        sub = f"Charging waited for the cheapest hours and started at {first_start:%H:%M}."
+    else:
+        sub = (f"Plug in on return. Charging waits for the cheapest hours and starts at "
+               f"{first_start:%H:%M}.")
+    if v2g_on and not len(sells):
+        sub += f" Prices {'were' if past else 'are'} too flat to sell power back."
+    when = (night_name(night) or f"Night of {night:%a %d %b}")
+    gain = cost_base - cost_opt
+    earns = round(cost_opt) < 0
+    gain_txt = (f"{abs(gain):,.0f} EUR {'better' if earns else 'less'} than charging on arrival"
+                if round(gain) > 0 else "the same as charging on arrival")
+    if n_short:          # less energy than needed, so a saving would be overstated
+        gain_txt = "for the energy that fits into the night"
+    wear_txt = f", after {v['wear_eur'].sum():,.0f} EUR battery wear" if len(sells) else ""
+    hero_text.markdown(f"""<div class="hero"><div class="headline" role="heading" aria-level="1">{headline}</div>
+<div class="sub">{sub}</div>
+<div class="links"><a class="main" href="#your-fleet" target="_self">Change my fleet</a>
+<a class="second" href="#van-by-van" target="_self">See each van</a></div></div>""",
+                       unsafe_allow_html=True)
+    hero_cost.markdown(f"""<div class="cost"><b>{abs(cost_opt):,.0f} EUR</b><div>{"Earned" if earns else "Charging cost"}, {when[0].lower() + when[1:]}.<br>{gain_txt[0].upper() + gain_txt[1:]}{wear_txt}.</div></div>""",
+                       unsafe_allow_html=True)
+
+    # The night as columns: height is the price, colour is what the fleet does
+    n_charge = ((v["charge"] if v2g_on else plan["opt"]) > 1e-6).sum(axis=0)
+    n_sell = (v["sold"] > 1e-6).sum(axis=0) if v2g_on else n_charge * 0
+    cols = pd.DataFrame({
+        "time": plan["idx"].tz_localize(None), "ct": p_all / 10,
+        "charging": n_charge, "selling": n_sell,
+        "state": ["Charging" if a and a >= b else "Selling back" if b else "Not charging"
+                  for a, b in zip(n_charge, n_sell)]})
+    cols["end"] = cols["time"] + pd.Timedelta(minutes=13)     # leaves a small gap
+    lo = min(plan["arr"].min() - 60, 6 * 60)                  # minutes after 12:00
+    hi = max(plan["dep"].max() + 60, 19 * 60)
+    cols = cols[(plan["minutes"] >= lo) & (plan["minutes"] < hi)]
+    states = {"Charging": CYAN, "Selling back": AMBER, "Not charging": "#2a72b7"}
+    if not n_sell.any():
+        states.pop("Selling back")
+    with hero_chart:
+        st.markdown('<div class="key">' + "".join(
+            f'<span><i style="background:{c_}"></i>{k}</span>' for k, c_ in states.items())
+            + "<span>Column height: price per kWh</span></div>", unsafe_allow_html=True)
+        st.altair_chart(
+            alt.Chart(cols).mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
+                x=alt.X("time:T", title=None, axis=alt.Axis(
+                    format="%H:%M", tickCount="hour", grid=False, labelColor="#d6e7f7", domainColor="#8fbbe3",
+                    tickColor="#8fbbe3", labelOverlap=True)),
+                x2="end:T",
+                y=alt.Y("ct:Q", title="ct per kWh", axis=alt.Axis(
+                    tickCount=3, grid=False, domain=False, ticks=False, labelColor="#d6e7f7",
+                    titleColor="#d6e7f7")),
+                y2=alt.datum(0),
+                color=alt.Color("state:N", legend=None, scale=alt.Scale(
+                    domain=list(states), range=list(states.values()))),
+                tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
+                         alt.Tooltip("ct:Q", format=".1f", title="ct per kWh" + (
+                             " incl. grid fee" if tariff else "")),
+                         alt.Tooltip("charging:Q", title="Vans charging")]
+                + ([alt.Tooltip("selling:Q", title="Vans selling")] if n_sell.any() else []),
+            ).properties(height=230, background="transparent"), width="stretch", theme=None)
+
+    if n_short:
+        st.warning(f"{n_short} of {n_vehicles} vans cannot be fully charged before they leave "
+                   f"({short.sum():,.0f} kWh short). Raise the "
                    f"depot load cap or charger power, or allow more time at the depot.")
 
-    # Timeline: price on top, one row per vehicle below (grey = plugged in, blue = charging,
-    # green = selling)
+    table_box = st.container()
+
+    # The night in detail: one row per van (grey = plugged in, blue = charging, orange =
+    # selling) and the depot load below
     fl = plan["fleet"]
     t0 = plan["idx"][0]
     windows = pd.DataFrame({
@@ -538,7 +605,7 @@ with tab_plan:
         "plug_in": [t0 + pd.Timedelta(minutes=m) for m in plan["arr"]],
         "leave": [t0 + pd.Timedelta(minutes=m) for m in plan["dep"]],
     })
-    show = list(fl["vehicle_id"][:40])
+    show = list(windows.sort_values(["leave", "vehicle_id"])["vehicle_id"][:40])
     w = windows[windows["vehicle_id"].isin(show)].copy()
     bl = blocks[blocks["vehicle_id"].isin(show)].assign(action="Charge")
     if len(sells):
@@ -546,9 +613,8 @@ with tab_plan:
     for df, cols in ((w, ["plug_in", "leave"]), (bl, ["start", "end"])):
         for c in cols:
             df[c] = df[c].dt.tz_localize(None)
-    price_df = pd.DataFrame({"time": plan["idx"].tz_localize(None), "price": plan["total"],
-                             "load": opt_load / 0.25})
-    # Same time range and left margin for all three charts, so they line up
+    price_df = pd.DataFrame({"time": plan["idx"].tz_localize(None), "load": opt_load / 0.25})
+    # Same time range and left margin for the charts, so they line up
     t_lo = (windows["plug_in"].min() - pd.Timedelta(hours=1)).tz_localize(None).floor("h")
     t_hi = (windows["leave"].max() + pd.Timedelta(hours=1)).tz_localize(None).ceil("h")
     price_df = price_df[(price_df["time"] >= t_lo) & (price_df["time"] <= t_hi)]
@@ -556,26 +622,19 @@ with tab_plan:
     x_axis = alt.Axis(format="%H:%M", labelOverlap="greedy", grid=False)
     no_x = alt.Axis(format="%H:%M", labels=False, ticks=False, grid=False, domain=False)
     y_ax = dict(tickCount=3, minExtent=56, maxExtent=56)
-    price_chart = alt.Chart(price_df).mark_line(interpolate="step-after", strokeWidth=2,
-                                                color=NEUTRAL).encode(
-        x=alt.X("time:T", title=None, scale=dom, axis=no_x),
-        y=alt.Y("price:Q", title=None, axis=alt.Axis(**y_ax)),
-        tooltip=[alt.Tooltip("time:T", format="%H:%M", title="Time"),
-                 alt.Tooltip("price:Q", format=".1f",
-                             title="Price incl. grid fee" if tariff else "Day-ahead price")],
-    ).properties(height=170, title="Price" + (" incl. grid fee" if tariff else "") + " (EUR/MWh)")
     y = alt.Y("vehicle_id:N", title=None, sort=show,
-              axis=alt.Axis(labelOverlap=False, minExtent=56, maxExtent=56))
-    plugged = alt.Chart(w).mark_bar(color="#e4e7ec", height=11, cornerRadius=3).encode(
+              axis=alt.Axis(labelOverlap=False, labelBound=False, labelFlush=False,
+                            minExtent=56, maxExtent=56))
+    plugged = alt.Chart(w).mark_bar(color="#dfe5ee", height=11, cornerRadius=3).encode(
         x=alt.X("plug_in:T", title=None, scale=dom, axis=no_x), x2="leave:T", y=y,
-        tooltip=[alt.Tooltip("vehicle_id:N", title="Vehicle"), alt.Tooltip("model:N", title="Model"),
+        tooltip=[alt.Tooltip("vehicle_id:N", title="Van"), alt.Tooltip("model:N", title="Model"),
                  alt.Tooltip("plug_in:T", format="%H:%M", title="Plugs in"),
                  alt.Tooltip("leave:T", format="%H:%M", title="Leaves")])
     action_colour = alt.Color("action:N", legend=None, scale=alt.Scale(
         domain=["Charge", "Sell"], range=[OPTIMISED, V2G]))
     charging = alt.Chart(bl).mark_bar(height=11, cornerRadius=3).encode(
         x=alt.X("start:T", scale=dom), x2="end:T", y=y, color=action_colour,
-        tooltip=[alt.Tooltip("vehicle_id:N", title="Vehicle"),
+        tooltip=[alt.Tooltip("vehicle_id:N", title="Van"),
                  alt.Tooltip("action:N", title="Signal"),
                  alt.Tooltip("start:T", format="%H:%M", title="From"),
                  alt.Tooltip("end:T", format="%H:%M", title="to"),
@@ -583,7 +642,7 @@ with tab_plan:
                  alt.Tooltip("energy_kwh:Q", format=".1f", title="kWh")])
     gantt = (plugged + charging).properties(
         height=max(120, 17 * len(show)),
-        title="Vehicles (grey: plugged in, blue: charging" + (", green: selling)" if v2g_on else ")"))
+        title="Vans (grey: plugged in, blue: charging" + (", orange: selling)" if v2g_on else ")"))
     load_chart = alt.Chart(price_df).mark_area(interpolate="step-after", color=OPTIMISED,
                                                opacity=0.25, line={"strokeWidth": 2}).encode(
         x=alt.X("time:T", title=None, scale=dom, axis=x_axis),
@@ -593,14 +652,25 @@ with tab_plan:
     ).properties(height=170, title="Depot load (kW" + (", below zero: feeding back)" if v2g_on else ")"))
     if depot_limit is not None:
         load_chart = load_chart + alt.Chart(pd.DataFrame({"load": [depot_limit]})).mark_rule(
-            color="#191919", strokeDash=[6, 4]).encode(y="load:Q")
+            color=INK, strokeDash=[6, 4]).encode(y="load:Q")
+    st.markdown('<div class="section">The night in detail</div>', unsafe_allow_html=True)
+    facts = (card("Energy charged", f"{(v['charge'] if v2g_on else plan['opt']).sum():,.0f} "
+                  "<span class='unit'>kWh</span>")
+             + card("Peak load", f"{max(peak_kw, 0):,.0f} <span class='unit'>kW</span>",
+                    f"cap {depot_limit:,.0f} kW" if depot_limit else
+                    f"{base_load.max() / 0.25:,.0f} kW if charging on arrival"))
+    if len(sells):
+        facts += (card("Sold back", f"{v['sold'].sum():,.0f} <span class='unit'>kWh</span>",
+                       f"up to {max(-opt_load.min() / 0.25, 0):,.0f} kW at once")
+                  + card("Gain from selling", f"{cost_smart - cost_opt:,.0f} "
+                         "<span class='unit'>EUR</span>", "on top of smart charging"))
+    st.markdown(f'<div class="kpis">{facts}</div>', unsafe_allow_html=True)
     with st.container(border=True):
-        st.altair_chart(price_chart, width="stretch")
         st.altair_chart(gantt, width="stretch")
         st.altair_chart(load_chart, width="stretch")
         if n_vehicles > len(show):
-            st.caption(f"Timeline shows the first {len(show)} of {n_vehicles} vehicles. The "
-                       f"schedule below and the download include all of them.")
+            st.caption(f"Timeline shows the first {len(show)} of {n_vehicles} vans. The "
+                       f"table above and the download include all of them.")
 
     if v2g_on:
         with st.container(border=True):
@@ -608,7 +678,7 @@ with tab_plan:
             sellers = (list(sells.groupby("vehicle_id")["energy_kwh"].sum()
                             .sort_values(ascending=False).index) if len(sells) else [])
             order_v = sellers + [i for i in fl["vehicle_id"] if i not in sellers]
-            pick = c_r.selectbox("Vehicle", order_v, key="soc_vehicle")
+            pick = c_r.selectbox("Van", order_v, key="soc_vehicle")
             c_l.markdown(f"**Battery level (%), {pick}** · {fl.set_index('vehicle_id').at[pick, 'model']}")
             i_v = int(fl.index[fl["vehicle_id"] == pick][0])
             use_slots = (plan["minutes"] >= plan["arr"][i_v]) & (plan["minutes"] < plan["ready"][i_v])
@@ -632,14 +702,14 @@ with tab_plan:
                          alt.Tooltip("signal:N", title="Signal")])
             floor_df = pd.DataFrame({"soc": [min_soc], "time": [t_hi],
                                      "label": [f"minimum for selling, {min_soc}%"]})
-            floor = alt.Chart(floor_df).mark_rule(color="#191919", strokeDash=[6, 4]).encode(y="soc:Q")
+            floor = alt.Chart(floor_df).mark_rule(color=INK, strokeDash=[6, 4]).encode(y="soc:Q")
             floor_txt = alt.Chart(floor_df).mark_text(
-                align="right", dx=-6, dy=10, color="#666666", fontSize=12).encode(
+                align="right", dx=-6, dy=10, color="#4d5f73", fontSize=12).encode(
                 x=alt.X("time:T", scale=dom), y="soc:Q", text="label:N")
             st.altair_chart((floor + floor_txt + soc_line + soc_hover).properties(
                 height=190), width="stretch")
 
-    # Schedule per vehicle and export for a charge point management system
+    # Schedule per van and export for a charge point management system
     table = blocks.assign(window=blocks["start"].dt.strftime("%H:%M") + "–" +
                           blocks["end"].dt.strftime("%H:%M")) \
         .groupby(["vehicle_id", "model"]).agg(
@@ -654,52 +724,55 @@ with tab_plan:
                 .groupby(sells["vehicle_id"]).agg(", ".join)
             table["selling_windows"] = table["vehicle_id"].map(sw).fillna("–")
             table["sold_kwh"] = v["sold"].sum(axis=1)
+    table = table.assign(short=short).sort_values(["leave", "vehicle_id"])
     table["plug_in"] = table["plug_in"].dt.strftime("%H:%M")
     table["leave"] = table["leave"].dt.strftime("%H:%M")
-    table["status"] = ["Short" if s > 0.5 else "Ready" for s in short]
+    table["status"] = ["Short" if s > 0.5 else "Ready" for s in table["short"]]
 
-    st.markdown("##### Schedule by vehicle")
-    exp_l, exp_r = st.columns([1, 2], vertical_alignment="center")
-    with exp_l:
-        export = all_blocks if v2g_on else blocks
-        export = export.assign(start=export["start"].dt.strftime("%Y-%m-%d %H:%M"),
-                               end=export["end"].dt.strftime("%Y-%m-%d %H:%M")).round(3)
-        st.download_button("Download schedule (CSV)", export.to_csv(index=False),
-                           file_name=f"charging_schedule_{night}.csv", mime="text/csv",
-                           type="primary", width="stretch",
-                           help="One row per charging block: vehicle, start, end, average kW, "
-                                "kWh and cost, in German local time.")
-    with exp_r:
-        # Simple timer rule for chargers without smart control
-        night_mask = (plan["minutes"] >= 6 * 60) & (plan["minutes"] < 20 * 60)
-        roll = pd.Series(plan["total"][night_mask]).rolling(16).mean()
-        if roll.notna().any():
-            end_i = int(roll.idxmin())
-            t_from = plan["idx"][night_mask][end_i - 15]
-            st.caption(f"Chargers without smart control: set a timer for **{t_from:%H:%M} to "
-                       f"{t_from + pd.Timedelta(hours=4):%H:%M}**, the cheapest 4 hours of "
-                       f"this night.")
-    v2g_cols = ["selling_windows", "sold_kwh"] if v2g_on else []
-    st.dataframe(
-        table[["vehicle_id", "model", "plug_in", *v2g_cols[:1], "charging_windows", "leave",
-               "energy_kwh", *v2g_cols[1:], "cost_eur", "status"]],
-        hide_index=True, width="stretch", height=min(420, 36 * (len(table) + 1)),
-        column_config={
-            "vehicle_id": st.column_config.TextColumn("Vehicle", width="small"),
-            "model": "Model", "plug_in": "Plugs in",
-            "charging_windows": st.column_config.TextColumn("Charge during", width="medium"),
-            "leave": "Leaves",
-            "selling_windows": st.column_config.TextColumn("Sell during", width="medium"),
-            "sold_kwh": st.column_config.NumberColumn("Sold back", format="%.0f kWh"),
-            "energy_kwh": st.column_config.NumberColumn("Charged", format="%.0f kWh")
-            if v2g_on else st.column_config.ProgressColumn(
-                "Energy", format="%.0f kWh", min_value=0,
-                max_value=float(max(table["energy_kwh"].max(), 1))),
-            "cost_eur": st.column_config.NumberColumn(
-                "Net cost" if v2g_on else "Cost", format="%.2f EUR",
-                help=("Charging cost, minus income from selling, plus battery wear. "
-                      if v2g_on else "") + "A minus sign means the vehicle earned money."),
-            "status": st.column_config.TextColumn("Status", width="small")})
+    with table_box:
+        st.markdown('<div class="section" id="van-by-van">Van by van, first to leave on top</div>',
+                    unsafe_allow_html=True)
+        exp_l, exp_r = st.columns([1, 2], vertical_alignment="center")
+        with exp_l:
+            export = all_blocks if v2g_on else blocks
+            export = export.assign(start=export["start"].dt.strftime("%Y-%m-%d %H:%M"),
+                                   end=export["end"].dt.strftime("%Y-%m-%d %H:%M")).round(3)
+            st.download_button("Download schedule (CSV)", export.to_csv(index=False),
+                               file_name=f"charging_schedule_{night}.csv", mime="text/csv",
+                               type="primary", width="stretch",
+                               help="One row per charging block: vehicle, start, end, average kW, "
+                                    "kWh and cost, in German local time.")
+        with exp_r:
+            # Simple timer rule for chargers without smart control
+            night_mask = (plan["minutes"] >= 6 * 60) & (plan["minutes"] < 20 * 60)
+            roll = pd.Series(plan["total"][night_mask]).rolling(16).mean()
+            if roll.notna().any():
+                end_i = int(roll.idxmin())
+                t_from = plan["idx"][night_mask][end_i - 15]
+                st.caption(f"Chargers without smart control: set a timer for **{t_from:%H:%M} to "
+                           f"{t_from + pd.Timedelta(hours=4):%H:%M}**, the cheapest 4 hours of "
+                           f"this night.")
+        v2g_cols = ["selling_windows", "sold_kwh"] if v2g_on else []
+        st.dataframe(
+            table[["vehicle_id", "model", "plug_in", *v2g_cols[:1], "charging_windows", "leave",
+                   "energy_kwh", *v2g_cols[1:], "cost_eur", "status"]],
+            hide_index=True, width="stretch", height=min(420, 36 * (len(table) + 1)),
+            column_config={
+                "vehicle_id": st.column_config.TextColumn("Van", width="small"),
+                "model": "Model", "plug_in": "Plugs in",
+                "charging_windows": st.column_config.TextColumn("Charge during", width="medium"),
+                "leave": "Leaves",
+                "selling_windows": st.column_config.TextColumn("Sell during", width="medium"),
+                "sold_kwh": st.column_config.NumberColumn("Sold back", format="%.0f kWh"),
+                "energy_kwh": st.column_config.NumberColumn("Charged", format="%.0f kWh", width="small")
+                if v2g_on else st.column_config.ProgressColumn(
+                    "Energy", format="%.0f kWh", min_value=0,
+                    max_value=float(max(table["energy_kwh"].max(), 1))),
+                "cost_eur": st.column_config.NumberColumn(
+                    "Net cost" if v2g_on else "Cost", format="%.2f EUR",
+                    help=("Charging cost, minus income from selling, plus battery wear. "
+                          if v2g_on else "") + "A minus sign means the van earned money."),
+                "status": st.column_config.TextColumn("Status", width="small")})
 
 # ---------- savings report ----------
 
@@ -709,7 +782,7 @@ with tab_report:
         period = st.date_input("Period", (first_day, last_day), min_value=first_day,
                                max_value=last_day)
     with rep_l:
-        st.markdown('<div class="planhead"><div class="eyebrow">Savings report</div>'
+        st.markdown('<div class="planhead">'
                     '<div class="title">What the plan saves compared with charging on '
                     'arrival</div></div>', unsafe_allow_html=True)
     if not isinstance(period, tuple) or len(period) != 2:
@@ -735,7 +808,7 @@ with tab_report:
     st.markdown('<div class="kpis">'
                 + card("Saving", f"{saving:,.0f} <span class='unit'>EUR</span>",
                        f"{share:.0%} of {cb:,.0f} EUR")
-                + card("Per vehicle", f"{per_vehicle_year:,.0f} <span class='unit'>EUR/yr</span>",
+                + card("Per van", f"{per_vehicle_year:,.0f} <span class='unit'>EUR/yr</span>",
                        f"{n_nights} nights, scaled to a year")
                 + card("Average price paid", f"{co / energy:,.0f} <span class='unit'>EUR/MWh</span>",
                        f"{cb / energy:,.0f} if charging on arrival")
@@ -746,7 +819,7 @@ with tab_report:
                        f"about {annual_mwh:,.0f} MWh a year")
                 + "</div>", unsafe_allow_html=True)
     if unmet >= 1:
-        st.warning(f"Some vehicles cannot be fully charged ({unmet:,.0f} kWh short over the "
+        st.warning(f"Some vans cannot be fully charged ({unmet:,.0f} kWh short over the "
                    f"period), so the optimised cost covers less energy and the saving is "
                    f"overstated. Raise the depot load cap or charger power.")
     if tariff is not None and annual_mwh > 100:
@@ -758,7 +831,7 @@ with tab_report:
     v2g_nights = None
     if v2g_on:
         ready = n_vehicles <= BIG_FLEET or st.session_state.get("v2g_report") == sc_period
-        if not ready and st.button(f"Calculate V2G for {n_vehicles} vehicles",
+        if not ready and st.button(f"Calculate V2G for {n_vehicles} vans",
                                    help="Takes about a minute for a large fleet."):
             st.session_state["v2g_report"], ready = sc_period, True
         if ready:
@@ -773,11 +846,11 @@ with tab_report:
                f"twice the wear, or none" if wear_yr >= 1 else "battery wear not counted")
         st.markdown('<div class="planhead"><div class="title">What V2G adds to smart charging'
                     '</div></div><div class="kpis">'
-                    + card("V2G gain per vehicle", f"{gain_yr:,.0f} <span class='unit'>EUR/yr</span>",
+                    + card("V2G gain per van", f"{gain_yr:,.0f} <span class='unit'>EUR/yr</span>",
                            rng)
                     + card("Smart charging alone",
                            f"{per_vehicle_year:,.0f} <span class='unit'>EUR/yr</span>",
-                           "per vehicle, against charging on arrival")
+                           "per van, against charging on arrival")
                     + card("Fleet gain from V2G", f"{gain:,.0f} <span class='unit'>EUR</span>",
                            f"over {n_nights} nights")
                     + card("Sold back", f"{v2g_nights['sold_mwh'].sum():,.1f} "
@@ -833,7 +906,7 @@ with tab_patterns:
     best = pd.DataFrame(rows)
     common = best["from"].dt.strftime("%H:%M").mode().iat[0]
     common_to = (pd.Timestamp(f"2000-01-01 {common}") + pd.Timedelta(hours=4)).strftime("%H:%M")
-    st.markdown('<div class="planhead"><div class="eyebrow">Price patterns</div>'
+    st.markdown('<div class="planhead">'
                 f'<div class="title">The cheapest 4 hours of the night most often start at '
                 f'{common} (until {common_to})</div></div>', unsafe_allow_html=True)
     st.caption("Based on the savings report period. A fixed timer captures part of the "
@@ -889,17 +962,17 @@ with tab_method:
     with left:
         st.markdown(
             "#### How the plan is made\n"
-            "For every vehicle and every 15-minute slot it is plugged in, the planner decides "
-            "how much energy to draw, between zero and the charger's limit. Every vehicle must "
+            "For every van and every 15-minute slot it is plugged in, the planner decides "
+            "how much energy to draw, between zero and the charger's limit. Every van must "
             "leave with the energy its next day needs. The planner minimises the total cost at "
             "day-ahead prices. With a grid connection limit, all chargers together may not "
             "exceed it in any slot.\n\n"
-            "Without a grid limit each vehicle's problem is independent and the optimum is to "
+            "Without a grid limit each van's problem is independent and the optimum is to "
             "fill its cheapest available slots first. With a limit, each night is solved as a "
             "linear programme with HiGHS. The full-year reference model in the repository uses "
             "Pyomo with HiGHS.\n\n"
             "**No forecast is needed.** Day-ahead prices for the whole next day are published "
-            "around 13:00, before the vehicles return, so every price in the charging window is "
+            "around 13:00, before the vans return, so every price in the charging window is "
             "known when the plan is made.\n\n"
             "#### Assumptions\n"
             "- Wholesale day-ahead prices (DE-LU, SDAC). Taxes, levies and margin can be added "
@@ -918,20 +991,20 @@ with tab_method:
         st.markdown(
             "#### Vehicle-to-grid (V2G)\n"
             "With V2G switched on, the plan tracks each battery's level and may also sell power "
-            "back at the day-ahead price. A vehicle sells only if the price covers recharging, "
+            "back at the day-ahead price. A van sells only if the price covers recharging, "
             "losses (8% each way) and battery wear, it stays above the minimum charge, and it "
             "still leaves with the same charge. It never sells at negative prices.\n\n"
             "**Battery wear** is an estimate: 4 ct per kWh sold for the ID. Buzz Cargo and "
             "E-Transit (assumed NMC cells) and 1 ct for the eSprinter (LFP). It comes from "
             "[ageing models published by NREL](https://github.com/NatLabRockies/BLAST-Lite) for "
-            "similar large cells, projected over 8 years, not from tests on these vehicles. "
+            "similar large cells, projected over 8 years, not from tests on these vans. "
             "Temperature is assumed constant and pack effects are not included.\n\n"
             "**Fees.** Power sold back is assumed to be refunded for other charges and for the "
             "lowest grid fee of the night. In practice this depends on rules that are still being "
             "introduced and on the contract."
         )
     with right:
-        st.markdown("#### Vehicles")
+        st.markdown("#### Vans")
         st.dataframe(pd.DataFrame(
             [(k, f"{v[0]} kWh", f"{v[1]} kW") for k, v in MODELS.items()],
             columns=["Model", "Usable battery", "Max AC charging"]),
